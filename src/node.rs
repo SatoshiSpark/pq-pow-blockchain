@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::Path,
     time::Duration,
@@ -18,11 +18,12 @@ use crate::{
     chain::{BlockAcceptance, Blockchain, ChainError, ConsensusParams, StoredTransaction},
     crypto::Hash,
     p2p::{
-        BlockTemplate, MAX_BLOCKS_PER_RESPONSE, MAX_PEERS_PER_RESPONSE, Message, P2pClient,
+        AddressActivity, AddressSummary, AddressUtxo, BlockTemplate, MAX_ADDRESS_PAGE_SIZE,
+        MAX_BLOCKS_PER_RESPONSE, MAX_PEERS_PER_RESPONSE, MempoolTransaction, Message, P2pClient,
         P2pError, TemplateTransaction, read_message, write_message,
     },
     storage::{BlockStore, StoreError},
-    transaction::{OutPoint, Transaction},
+    transaction::{OutPoint, Transaction, TxOutput},
 };
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -57,6 +58,12 @@ pub struct Node {
     mempool: BTreeMap<Hash, MempoolEntry>,
     mempool_spent: HashSet<OutPoint>,
     peers: Vec<SocketAddr>,
+}
+
+#[derive(Default)]
+struct AddressScan {
+    utxos: Vec<AddressUtxo>,
+    history: Vec<AddressActivity>,
 }
 
 impl std::fmt::Debug for Node {
@@ -210,6 +217,175 @@ impl Node {
             max_block_size: MAX_BLOCK_SIZE as u64,
             subsidy: BLOCK_SUBSIDY,
         })
+    }
+
+    /// Returns canonical-chain balance and activity counts for an address.
+    pub fn address_summary(
+        &self,
+        address: crate::crypto::Address,
+    ) -> Result<AddressSummary, NodeError> {
+        let scan = self.scan_address(address)?;
+        let mut confirmed_balance = 0u128;
+        let mut available_balance = 0u128;
+        let mut available_utxo_count = 0u64;
+        for utxo in &scan.utxos {
+            confirmed_balance = confirmed_balance
+                .checked_add(utxo.output.amount)
+                .ok_or(ChainError::AmountOverflow)?;
+            if !utxo.reserved_by_mempool {
+                available_balance = available_balance
+                    .checked_add(utxo.output.amount)
+                    .ok_or(ChainError::AmountOverflow)?;
+                available_utxo_count = available_utxo_count
+                    .checked_add(1)
+                    .ok_or(ChainError::AmountOverflow)?;
+            }
+        }
+        Ok(AddressSummary {
+            address,
+            confirmed_balance,
+            available_balance,
+            utxo_count: u64::try_from(scan.utxos.len()).map_err(|_| ChainError::AmountOverflow)?,
+            available_utxo_count,
+            history_count: u64::try_from(scan.history.len())
+                .map_err(|_| ChainError::AmountOverflow)?,
+        })
+    }
+
+    /// Returns a page of unspent outputs for an address.
+    pub fn address_utxos(
+        &self,
+        address: crate::crypto::Address,
+        offset: u64,
+        limit: u16,
+    ) -> Result<(u64, Vec<AddressUtxo>), NodeError> {
+        validate_address_page(limit)?;
+        let scan = self.scan_address(address)?;
+        Ok(page(&scan.utxos, offset, limit))
+    }
+
+    /// Returns a newest-first page of canonical-chain activity for an address.
+    pub fn address_history(
+        &self,
+        address: crate::crypto::Address,
+        offset: u64,
+        limit: u16,
+    ) -> Result<(u64, Vec<AddressActivity>), NodeError> {
+        validate_address_page(limit)?;
+        let scan = self.scan_address(address)?;
+        Ok(page(&scan.history, offset, limit))
+    }
+
+    /// Returns the current mempool in descending fee-rate order.
+    pub fn mempool_transactions(&self) -> Vec<MempoolTransaction> {
+        self.mempool_candidates(usize::MAX)
+            .into_iter()
+            .map(|entry| MempoolTransaction {
+                txid: entry.txid,
+                fee: entry.fee,
+                serialized_size: entry.serialized_size,
+            })
+            .collect()
+    }
+
+    fn scan_address(&self, address: crate::crypto::Address) -> Result<AddressScan, NodeError> {
+        let mut tracked = HashMap::<OutPoint, AddressUtxo>::new();
+        let mut history = Vec::new();
+
+        for (height, block) in self.chain.blocks().iter().enumerate() {
+            let height = u64::try_from(height).map_err(|_| ChainError::HeightOverflow)?;
+            let coinbase_id = block.coinbase.txid()?;
+            let coinbase_received = sum_address_outputs(&block.coinbase.outputs, address)?;
+            if coinbase_received > 0 {
+                history.push(AddressActivity {
+                    txid: coinbase_id,
+                    height,
+                    coinbase: true,
+                    received: coinbase_received,
+                    spent: 0,
+                });
+            }
+
+            for transaction in &block.transactions {
+                let txid = transaction.txid().map_err(ChainError::from)?;
+                let mut spent = 0u128;
+                for input in &transaction.inputs {
+                    if let Some(utxo) = tracked.remove(&input.previous_output) {
+                        spent = spent
+                            .checked_add(utxo.output.amount)
+                            .ok_or(ChainError::AmountOverflow)?;
+                    }
+                }
+
+                let mut received = 0u128;
+                for (index, output) in transaction.outputs.iter().enumerate() {
+                    if output.address == address {
+                        received = received
+                            .checked_add(output.amount)
+                            .ok_or(ChainError::AmountOverflow)?;
+                        let output_index =
+                            u32::try_from(index).map_err(|_| ChainError::AmountOverflow)?;
+                        let outpoint = OutPoint {
+                            transaction_id: txid,
+                            output_index,
+                        };
+                        tracked.insert(
+                            outpoint,
+                            AddressUtxo {
+                                outpoint,
+                                output: *output,
+                                created_height: height,
+                                coinbase: false,
+                                reserved_by_mempool: false,
+                            },
+                        );
+                    }
+                }
+                if received > 0 || spent > 0 {
+                    history.push(AddressActivity {
+                        txid,
+                        height,
+                        coinbase: false,
+                        received,
+                        spent,
+                    });
+                }
+            }
+
+            for (index, output) in block.coinbase.outputs.iter().enumerate() {
+                if output.address == address {
+                    let output_index =
+                        u32::try_from(index).map_err(|_| ChainError::AmountOverflow)?;
+                    let outpoint = OutPoint {
+                        transaction_id: coinbase_id,
+                        output_index,
+                    };
+                    tracked.insert(
+                        outpoint,
+                        AddressUtxo {
+                            outpoint,
+                            output: *output,
+                            created_height: height,
+                            coinbase: true,
+                            reserved_by_mempool: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut utxos: Vec<_> = tracked.into_values().collect();
+        for utxo in &mut utxos {
+            utxo.reserved_by_mempool = self.mempool_spent.contains(&utxo.outpoint);
+        }
+        utxos.sort_by(|left, right| {
+            left.outpoint
+                .transaction_id
+                .cmp(&right.outpoint.transaction_id)
+                .then_with(|| left.outpoint.output_index.cmp(&right.outpoint.output_index))
+        });
+        history.reverse();
+        Ok(AddressScan { utxos, history })
     }
 
     /// Adds a peer address for best-effort block/transaction relaying.
@@ -484,6 +660,44 @@ impl Node {
                     .take(MAX_PEERS_PER_RESPONSE)
                     .collect(),
             }),
+            Message::GetAddressSummary { address } => Ok(Message::AddressSummaryData {
+                summary: self.address_summary(address)?,
+            }),
+            Message::GetAddressUtxos {
+                address,
+                offset,
+                limit,
+            } => {
+                if !valid_address_page_limit(limit) {
+                    return Ok(invalid_address_page_response());
+                }
+                let (total, utxos) = self.address_utxos(address, offset, limit)?;
+                Ok(Message::AddressUtxosData {
+                    address,
+                    offset,
+                    total,
+                    utxos,
+                })
+            }
+            Message::GetAddressHistory {
+                address,
+                offset,
+                limit,
+            } => {
+                if !valid_address_page_limit(limit) {
+                    return Ok(invalid_address_page_response());
+                }
+                let (total, entries) = self.address_history(address, offset, limit)?;
+                Ok(Message::AddressHistoryData {
+                    address,
+                    offset,
+                    total,
+                    entries,
+                })
+            }
+            Message::GetMempool => Ok(Message::MempoolData {
+                transactions: self.mempool_transactions(),
+            }),
             Message::GetTemplate { known_template_id } => {
                 let template = self.block_template()?;
                 let unchanged = known_template_id == Some(template.template_id);
@@ -675,6 +889,45 @@ fn compare_fee_rate(
     ((left_fee % left_size) * right_size).cmp(&((right_fee % right_size) * left_size))
 }
 
+fn sum_address_outputs(
+    outputs: &[TxOutput],
+    address: crate::crypto::Address,
+) -> Result<u128, NodeError> {
+    outputs
+        .iter()
+        .filter(|output| output.address == address)
+        .try_fold(0u128, |sum, output| {
+            sum.checked_add(output.amount)
+                .ok_or_else(|| ChainError::AmountOverflow.into())
+        })
+}
+
+fn page<T: Clone>(items: &[T], offset: u64, limit: u16) -> (u64, Vec<T>) {
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(items.len());
+    let end = start.saturating_add(usize::from(limit)).min(items.len());
+    (items.len() as u64, items[start..end].to_vec())
+}
+
+fn valid_address_page_limit(limit: u16) -> bool {
+    (1..=MAX_ADDRESS_PAGE_SIZE).contains(&limit)
+}
+
+fn validate_address_page(limit: u16) -> Result<(), NodeError> {
+    if valid_address_page_limit(limit) {
+        Ok(())
+    } else {
+        Err(NodeError::InvalidAddressPage(limit))
+    }
+}
+
+fn invalid_address_page_response() -> Message {
+    Message::Rejected {
+        reason: format!("address page limit must be between 1 and {MAX_ADDRESS_PAGE_SIZE}"),
+    }
+}
+
 fn is_public_peer(peer: SocketAddr) -> bool {
     match peer.ip() {
         IpAddr::V4(address) => {
@@ -742,6 +995,9 @@ pub enum NodeError {
     /// The node already tracks the maximum configured/discovered peer set.
     #[error("maximum known peer count reached")]
     PeerLimitReached,
+    /// An address query requested an unsupported page size.
+    #[error("address page limit {0} is outside 1..={MAX_ADDRESS_PAGE_SIZE}")]
+    InvalidAddressPage(u16),
     /// The in-memory transaction pool reached its configured capacity.
     #[error("mempool is full")]
     MempoolFull,
@@ -805,7 +1061,9 @@ mod tests {
         let accepted = node.submit_block(block.clone()).unwrap();
         let block_id = accepted.block_id;
         let coinbase_id = block.coinbase.txid().unwrap();
+        let miner_address = miner.address();
         let receiver = KeyPair::generate(SignatureSuite::MlDsa65).unwrap();
+        let receiver_address = receiver.address();
         let transaction = Transaction::sign(
             &[OutPoint {
                 transaction_id: coinbase_id,
@@ -819,6 +1077,29 @@ mod tests {
         )
         .unwrap();
         let txid = transaction.txid().unwrap();
+        let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_address = relay_listener.local_addr().unwrap();
+        node.add_peer(relay_address).unwrap();
+        let relay_thread = thread::spawn(move || {
+            let (mut stream, _) = relay_listener.accept().unwrap();
+            let request = read_message(&mut stream).unwrap();
+            let Message::SubmitTransaction { transaction } = request else {
+                panic!("expected zero-fee transaction relay");
+            };
+            assert_eq!(transaction.txid().unwrap(), txid);
+            write_message(
+                &mut stream,
+                &Message::Accepted {
+                    object: "transaction".into(),
+                    id: txid,
+                    height: None,
+                    is_best_chain: None,
+                    cumulative_work: None,
+                    relay_failures: vec![],
+                },
+            )
+            .unwrap();
+        });
 
         assert!(matches!(
             node.handle_message(Message::GetBlocks {
@@ -840,9 +1121,17 @@ mod tests {
                 client.send_transaction(transaction).unwrap(),
                 client.get_transaction(txid).unwrap(),
                 client.get_template(None).unwrap(),
+                client.get_address_summary(miner_address).unwrap(),
+                client
+                    .get_address_utxos(miner_address, 0, MAX_ADDRESS_PAGE_SIZE)
+                    .unwrap(),
+                client
+                    .get_address_history(miner_address, 0, MAX_ADDRESS_PAGE_SIZE)
+                    .unwrap(),
+                client.get_mempool().unwrap(),
             )
         });
-        for _ in 0..6 {
+        for _ in 0..10 {
             let (mut stream, _) = listener.accept().unwrap();
             node.handle_stream(&mut stream).unwrap();
         }
@@ -853,6 +1142,10 @@ mod tests {
             accepted_transaction,
             transaction_response,
             template_response,
+            address_summary,
+            address_utxos,
+            address_history,
+            mempool,
         ) = request_thread.join().unwrap();
         assert!(matches!(
             tip,
@@ -873,7 +1166,9 @@ mod tests {
         ));
         assert!(matches!(
             accepted_transaction,
-            Message::Accepted { object, id, .. } if object == "transaction" && id == txid
+            Message::Accepted {
+                object, id, relay_failures, ..
+            } if object == "transaction" && id == txid && relay_failures.is_empty()
         ));
         assert!(matches!(
             transaction_response,
@@ -891,6 +1186,10 @@ mod tests {
         assert_eq!(template.candidates.len(), 1);
         assert_eq!(template.candidates[0].txid, txid);
         assert_eq!(template.candidates[0].fee, 0);
+        let payout = crate::miner::WeightedPayoutProvider::new(vec![(miner_address, 1)]).unwrap();
+        let zero_fee_block = crate::miner::build_candidate_block(&template, &payout).unwrap();
+        assert_eq!(zero_fee_block.transactions.len(), 1);
+        assert_eq!(zero_fee_block.coinbase.outputs[0].amount, BLOCK_SUBSIDY);
         assert!(matches!(
             node.handle_message(Message::GetTemplate {
                 known_template_id: Some(template.template_id),
@@ -899,6 +1198,43 @@ mod tests {
             Message::TemplateData { template: None }
         ));
         assert_eq!(node.mempool_len(), 1);
+        assert!(matches!(
+            address_summary,
+            Message::AddressSummaryData { summary }
+                if summary.address == miner_address
+                    && summary.confirmed_balance == BLOCK_SUBSIDY
+                    && summary.available_balance == 0
+                    && summary.utxo_count == 1
+                    && summary.available_utxo_count == 0
+                    && summary.history_count == 1
+        ));
+        assert!(matches!(
+            address_utxos,
+            Message::AddressUtxosData { utxos, total: 1, .. }
+                if utxos[0].reserved_by_mempool && utxos[0].coinbase
+        ));
+        assert!(matches!(
+            address_history,
+            Message::AddressHistoryData { total: 1, entries, .. }
+                if entries[0].txid == coinbase_id
+                    && entries[0].received == BLOCK_SUBSIDY
+                    && entries[0].spent == 0
+        ));
+        assert!(matches!(
+            mempool,
+            Message::MempoolData { transactions }
+                if transactions.len() == 1 && transactions[0].fee == 0
+        ));
+        assert!(matches!(
+            node.handle_message(Message::GetAddressUtxos {
+                address: receiver_address,
+                offset: 0,
+                limit: MAX_ADDRESS_PAGE_SIZE + 1,
+            })
+            .unwrap(),
+            Message::Rejected { .. }
+        ));
+        relay_thread.join().unwrap();
 
         drop(node);
         let reloaded = Node::open(&directory, params, RANDOMX_KEY).unwrap();

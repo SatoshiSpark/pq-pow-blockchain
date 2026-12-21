@@ -8,7 +8,7 @@ protocol.
 > **Status:** experimental public-testnet software. It is not audited and is
 > not suitable for real funds. See [Before using this beyond development](#before-using-this-beyond-development).
 
-**Jump to:** [Build and test](#build-and-test) · [Node and miner usage](#usage-node-and-miner) · [Consensus](#consensus-and-transaction-details) · [Peer protocol](#data-and-peer-protocol-reference) · [Current gaps](#before-using-this-beyond-development)
+**Jump to:** [Build and test](#build-and-test) · [Node and miner](#usage-node-and-miner) · [Wallet](#5-wallet-cli) · [Explorer](#6-browser-explorer) · [Consensus](#consensus-and-transaction-details) · [Peer protocol](#data-and-peer-protocol-reference) · [Current gaps](#before-using-this-beyond-development)
 
 ## What the defaults mean
 
@@ -249,16 +249,140 @@ light-mode worker also initializes its own RandomX engine, so more workers
 require more memory. The binary is a solo miner; it does not implement a pool
 protocol.
 
-### 5. Use the node's peer protocol
+### 5. Wallet CLI
 
-The node binary has no command-line subcommands for querying blocks, viewing
-the mempool, submitting transactions, or sending blocks. Those operations are
-available through the Rust `P2pClient` API and the node's TCP protocol.
+The wallet CLI generates standardized PQ keypairs, stores secret keys in an
+encrypted file, queries a node for address data, and constructs and submits
+payments. It does not expose a server or provide custody/recovery services.
+
+Create a wallet:
+
+```sh
+cargo run --release --bin wallet -- init \
+  --wallet ./pq-wallet.json --suite 32 --label primary
+```
+
+The wallet prompts twice for a passphrase without echoing it. Use at least 12
+characters; use a longer, unique passphrase if possible. The file is encrypted
+with Argon2id (64 MiB, three iterations) and XChaCha20-Poly1305, with a random
+salt and nonce. On Unix, the wallet file is restricted to owner read/write
+permissions. Protect backups as carefully as the original: there is no
+password reset or recovery key. Creating a wallet never overwrites an
+existing file. `--suite` accepts only standardized consensus suite IDs 32–46
+and defaults to 32 (ML-DSA-44).
+
+Manage wallet keys and passphrases:
+
+```sh
+cargo run --release --bin wallet -- list --wallet ./pq-wallet.json
+cargo run --release --bin wallet -- new-address \
+  --wallet ./pq-wallet.json --suite 35 --label sphincs-backup
+cargo run --release --bin wallet -- change-passphrase --wallet ./pq-wallet.json
+```
+
+Each command prompts for the passphrase. `new-address` adds a key to the same
+encrypted wallet. `change-passphrase` prompts for the current passphrase and
+twice for the new one. Addresses use `SUITE_ID:64_HEX_CHARACTERS`, for example
+`32:<64-hex-character-public-key-hash>`. This simple form has no checksum, so
+copy addresses carefully.
+
+Query confirmed balance and activity from the node:
+
+```sh
+cargo run --release --bin wallet -- balance \
+  --wallet ./pq-wallet.json --node 127.0.0.1:18444
+cargo run --release --bin wallet -- history \
+  --wallet ./pq-wallet.json --node 127.0.0.1:18444 --limit 50
+```
+
+The default node is `127.0.0.1:18444`. Balance shows each address's confirmed
+balance and available balance; outputs reserved by mempool transactions are
+excluded from the available amount. History lists confirmed canonical-chain
+activity, newest first. It defaults to 100 entries per address; `--limit`
+sets a positive maximum. Unconfirmed incoming payments are not included.
+Before querying or submitting, the wallet checks that the node reports this
+protocol deployment's network ID.
+
+Send a payment by specifying exactly one fee option:
+
+```sh
+# --fee is a coin amount with up to 18 decimal places
+cargo run --release --bin wallet -- send \
+  --wallet ./pq-wallet.json --node 127.0.0.1:18444 \
+  --to '32:<64-hex-character-public-key-hash>' --amount 0.25 --fee 0.001
+
+# --fee-rate is an integer number of atomic units per serialized byte
+cargo run --release --bin wallet -- send \
+  --wallet ./pq-wallet.json --node 127.0.0.1:18444 \
+  --to '35:<64-hex-character-public-key-hash>' --amount 0.25 --fee-rate 2
+
+# Zero fee is valid and explicit
+cargo run --release --bin wallet -- send \
+  --wallet ./pq-wallet.json --node 127.0.0.1:18444 \
+  --to '32:<64-hex-character-public-key-hash>' --amount 0.25 --fee 0
+```
+
+The wallet fetches spendable UTXOs, selects owned outputs largest-first, signs
+the transaction, returns change to its first address, and submits it to the
+node. The signed canonical size (including PQ keys and signatures) is used for
+rate-based fees. An accepted transaction is in the mempool, not yet confirmed.
+Zero-fee transactions are valid and there is no minimum-fee rule, but a
+conflicting transaction can only be replaced under the node's stricter RBF
+fee policy. Passphrases are never accepted as command-line arguments; unlocked
+keys do reside in process memory while the command runs. Run
+`cargo run --bin wallet -- --help` for the synopsis.
+
+### 6. Browser explorer
+
+The read-only explorer serves node data locally. Start a node, then run:
+
+```sh
+cargo run --release --bin explorer -- \
+  --node 127.0.0.1:18444 --bind 127.0.0.1:8080
+```
+
+Open <http://127.0.0.1:8080/>. The defaults are node `127.0.0.1:18444` and
+bind address `127.0.0.1:8080`; startup checks that the node reports this
+network's ID. Available pages:
+
+| Page | Contents |
+| --- | --- |
+| `/` | Network ID, selected tip, cumulative work, and recent canonical blocks. |
+| `/blocks?start=0` | Canonical blocks, 20 per page. |
+| `/block?hash=<64-hex-id>` | A known block's header, coinbase, transactions, and outputs; known side-branch blocks can be opened by ID. |
+| `/tx?hash=<64-hex-id>` | Transaction or coinbase details, inputs, outputs, public keys, and signatures. |
+| `/address?suite=32&hash=<64-hex-hash>` | Confirmed/available balance, UTXOs, and canonical activity, with independent 100-item pages. |
+| `/mempool` | Unconfirmed transactions in fee-rate order, including fees, exact fee-rate ratios, and sizes. |
+
+Use the header forms to search block IDs, transaction IDs, and
+suite-tagged address hashes. The UI follows the node's current canonical
+best-work chain, which may change after a reorganization. Address data is
+computed by scanning the chain on each request rather than from a persistent
+address index, so address pages can be slow on long histories. Blocks are
+fetched one at a time through the current P2P protocol.
+
+The default binding is loopback. `--bind` accepts a numeric socket address;
+binding elsewhere warns that there is no authentication or access control.
+Do not expose it directly to an untrusted network. The explorer is read-only
+and does not relay transactions, mine, or ask for wallet secrets. It does not
+load third-party scripts or styles. Run
+`cargo run --bin explorer -- --help` for options.
+
+### 7. Use the node's peer protocol
+
+The node binary has no command-line subcommands for querying blocks,
+submitting transactions, or sending blocks. These operations are available
+through the Rust `P2pClient` API and TCP protocol. The wallet and explorer use
+the address and mempool queries below.
 
 | Request | What it does | Response/notes |
 | --- | --- | --- |
 | `GetTip` | Gets the node's selected tip, height, network ID, and cumulative work. | Empty nodes have no height or block ID. Cumulative work is hexadecimal text. |
 | `GetPeers` | Requests peer candidates. | At most 32 public addresses. |
+| `GetAddressSummary { address }` | Gets confirmed/available balance and output/activity counts. | Canonical-chain scan; available balance excludes outputs reserved by mempool spends. |
+| `GetAddressUtxos { address, offset, limit }` | Gets a page of current address UTXOs. | Page limit is 1–100; includes a mempool-reserved flag. |
+| `GetAddressHistory { address, offset, limit }` | Gets newest-first canonical address activity. | Page limit is 1–100. |
+| `GetMempool` | Gets compact summaries of unconfirmed transactions in fee-rate order. | Current in-memory mempool; fetch full transaction details separately by ID. |
 | `GetBlocks { start_height, count }` | Gets canonical best-work blocks starting at a height. | `count` must be 1; this protocol version returns at most one block per request. |
 | `GetBlock { block_id }` | Looks up a block by its RandomX ID. | May return any validated known block, including a side-branch block. |
 | `GetTransaction { txid }` | Looks up a transaction or coinbase by ID. | Searches the mempool and validated block index. |
@@ -289,12 +413,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`P2pClient` also has helpers for templates, block/transaction lookups, and
-block/transaction submission. Use `request(&P2pMessage::...)` for `GetPeers`
-and `GetBlocks`. A transaction or block submission receives a `Rejected`
-response when validation or policy fails. A block's `Accepted` response
-includes whether it became the current best-work tip; acceptance alone does not
-mean it won fork choice.
+`P2pClient` also has helpers for templates, address summaries, UTXO/history
+pages, mempool data, block/transaction lookups, and block/transaction
+submission. Use `request(&P2pMessage::...)` for `GetPeers` and `GetBlocks`.
+A transaction or block submission receives a `Rejected` response when
+validation or policy fails. A block's `Accepted` response includes whether it
+became the current best-work tip; acceptance alone does not mean it won fork
+choice.
 
 The protocol is one request and one response per TCP connection. Each message
 is JSON preceded by a four-byte little-endian payload length; the maximum frame
@@ -302,7 +427,7 @@ is 64 MiB. Consensus hashing uses separate canonical binary encodings, not the
 JSON representation. This is a custom TCP protocol, not HTTP, so `curl` is not
 a node client. The wire protocol is plaintext and has no peer authentication.
 
-### 6. Build transactions with the Rust API
+### 8. Build transactions with the Rust API
 
 The transaction model is intentionally small: ordered input outpoints,
 pay-to-PQ-key-hash outputs, and one public key/signature witness per input.
@@ -338,14 +463,14 @@ duplicate inputs, output positivity, value conservation, and size before
 accepting a transaction. The transaction is not confirmed just because it is
 in the mempool.
 
-There is no wallet, key-management CLI, address encoder, or P2P UTXO query.
-An application must manage keys safely and track spendable outputs itself.
-When embedding a node, `Node::chain()` exposes the validated chain API,
-including UTXO lookups; a network-only wallet would need to scan blocks or
-maintain its own index. `parse_coin_amount` and `format_coin_amount` handle
+The wallet binary and encrypted wallet API provide basic key management and
+transaction construction. The wire address syntax has no checksum and must be
+displayed carefully. Address queries currently scan the canonical chain, and
+the wallet does not implement coin control, unconfirmed change chaining, or
+automatic fee bumping. `parse_coin_amount` and `format_coin_amount` handle
 decimal amounts without floating point.
 
-### 7. Embed node or mining functionality
+### 9. Embed node or mining functionality
 
 The library exposes the same building blocks used by the binaries:
 
@@ -451,6 +576,8 @@ configuration; neither establishes a trusted genesis block.
   A block can be fetched by ID even if it is on a side branch; height-based
   block ranges refer to the current best-work chain.
 - The mempool and peer configuration are runtime state, not durable data.
+- Address UTXO, balance, and activity queries are rebuilt by scanning the
+  selected chain; there is no separate persistent address index.
 
 ### Request and response inventory
 
@@ -461,6 +588,10 @@ generic peer may also respond with `Rejected { reason }` to an invalid request.
 | --- | --- |
 | `GetTip` | `Tip { network_id, height, block_id, cumulative_work }` |
 | `GetPeers` | `Peers { network_id, peers }` |
+| `GetAddressSummary { address }` | `AddressSummaryData { summary }` |
+| `GetAddressUtxos { address, offset, limit }` | `AddressUtxosData { address, offset, total, utxos }` |
+| `GetAddressHistory { address, offset, limit }` | `AddressHistoryData { address, offset, total, entries }` |
+| `GetMempool` | `MempoolData { transactions }` |
 | `GetBlocks { start_height, count }` | `Blocks { start_height, blocks }` |
 | `GetBlock { block_id }` | `BlockData { block }` |
 | `GetTransaction { txid }` | `TransactionData { transaction }` |
@@ -472,7 +603,8 @@ generic peer may also respond with `Rejected { reason }` to an invalid request.
 return an optional value when the requested ID is unknown. A stored transaction
 is tagged as `ordinary` or `coinbase`. `Accepted` includes an object type, ID,
 optional block height and chainwork, optional best-tip status, and best-effort
-relay failures.
+relay failures. Address query page limits are validated and capped at 100;
+their counts and activity include only the selected canonical chain.
 
 ## Before using this beyond development
 
@@ -484,10 +616,16 @@ wallet. The main operational and security work still required includes:
   unauthenticated; public blockchain data needs no confidentiality, but
   operators may still need peer admission and abuse controls.
 - The node synchronizes during startup only. There is no background resync,
-  durable mempool, wallet, address-index or UTXO RPC, transaction-construction
-  CLI, or pool-mining protocol.
+  durable mempool, or pool-mining protocol. Address queries and explorer pages
+  scan the selected chain rather than using a persistent address index.
 - Each known branch keeps a full UTXO snapshot in memory. The file-per-block
   archive has no pruning or indexed database.
+- The wallet is a basic encrypted key store and transaction CLI, not an
+  audited hardware wallet or recovery system. It has no coin control,
+  fee-bumping workflow, or checksum address format.
+- The explorer is a read-only local UI without authentication. Keep its
+  default loopback binding unless an independently secured access layer is
+  configured.
 - The initial proof-of-work target is deliberately easy for development, and
   the RandomX seed key is fixed. Real deployment requires a reviewed
   difficulty/seed policy, network identity, and consensus specification.
@@ -506,4 +644,10 @@ commitments, RandomX-backed block acceptance, UTXO ownership and conservation,
 duplicate/missing inputs, future and equal timestamps, difficulty clamps and
 retarget scheduling, fork reorganization, peer framing and requests, mempool
 fee selection and replacement, miner payout splitting and CLI parsing, and
-persistent block reload.
+persistent block reload. Wallet tests cover encrypted round trips, wrong
+passphrases, tampering, key labels and suites, file overwrite protection,
+transaction construction, fee-rate sizing, and zero fees. Node integration
+tests cover address summary/UTXO/history pages, mempool reservations, invalid
+page limits, and zero-fee transaction relay and mining. Explorer and wallet
+CLI tests cover route/input validation, HTML escaping, address parsing, and
+explicit zero-fee options.

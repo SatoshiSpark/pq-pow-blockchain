@@ -16,8 +16,8 @@ use thiserror::Error;
 use crate::{
     block::Block,
     chain::{BlockAcceptance, StoredTransaction},
-    crypto::Hash,
-    transaction::Transaction,
+    crypto::{Address, Hash},
+    transaction::{OutPoint, Transaction, TxOutput},
 };
 
 /// Maximum encoded P2P frame size, including JSON formatting.
@@ -26,6 +26,8 @@ pub const MAX_P2P_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 pub const MAX_BLOCKS_PER_RESPONSE: usize = 1;
 /// Maximum number of peer addresses shared in one response.
 pub const MAX_PEERS_PER_RESPONSE: usize = 32;
+/// Maximum number of address UTXOs or history entries returned by one request.
+pub const MAX_ADDRESS_PAGE_SIZE: u16 = 100;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Messages supported by the initial peer protocol.
@@ -36,12 +38,69 @@ pub enum Message {
     GetTip,
     /// Ask for peer addresses known by the remote node.
     GetPeers,
+    /// Ask for the confirmed and currently available balance for an address.
+    GetAddressSummary {
+        /// Address to inspect.
+        address: Address,
+    },
+    /// Ask for a page of currently unspent outputs for an address.
+    GetAddressUtxos {
+        /// Address to inspect.
+        address: Address,
+        /// Zero-based item offset.
+        offset: u64,
+        /// Requested page size, capped by [`MAX_ADDRESS_PAGE_SIZE`].
+        limit: u16,
+    },
+    /// Ask for a page of canonical-chain activity for an address.
+    GetAddressHistory {
+        /// Address to inspect.
+        address: Address,
+        /// Zero-based item offset.
+        offset: u64,
+        /// Requested page size, capped by [`MAX_ADDRESS_PAGE_SIZE`].
+        limit: u16,
+    },
+    /// Ask for the node's current unconfirmed mempool transactions.
+    GetMempool,
     /// Candidate peer addresses; they are untrusted and must be validated.
     Peers {
         /// Public identifier of the consensus network.
         network_id: Hash,
         /// Addresses, capped by [`MAX_PEERS_PER_RESPONSE`].
         peers: Vec<SocketAddr>,
+    },
+    /// Confirmed and mempool-unreserved balance summary for an address.
+    AddressSummaryData {
+        /// Current summary, including zero balances.
+        summary: AddressSummary,
+    },
+    /// One page of current unspent outputs for an address.
+    AddressUtxosData {
+        /// Address queried.
+        address: Address,
+        /// Offset used for this page.
+        offset: u64,
+        /// Total number of results across all pages.
+        total: u64,
+        /// Returned UTXOs.
+        utxos: Vec<AddressUtxo>,
+    },
+    /// One page of canonical-chain activity for an address.
+    AddressHistoryData {
+        /// Address queried.
+        address: Address,
+        /// Offset used for this page.
+        offset: u64,
+        /// Total number of results across all pages.
+        total: u64,
+        /// Returned activities, newest first.
+        entries: Vec<AddressActivity>,
+    },
+    /// Compact summaries of current mempool transactions, fee-rate ordered.
+    MempoolData {
+        /// At most the node's configured mempool capacity.
+        transactions: Vec<MempoolTransaction>,
     },
     /// Ask for a block template, optionally reusing a known template ID.
     GetTemplate {
@@ -143,6 +202,66 @@ pub struct TemplateTransaction {
     pub serialized_size: u64,
 }
 
+/// Compact summary for a transaction currently in a node's mempool.
+///
+/// Full transaction details can be fetched separately by its transaction ID.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MempoolTransaction {
+    /// Transaction identifier; fetch details with `GetTransaction`.
+    pub txid: Hash,
+    /// Input value minus output value.
+    pub fee: u128,
+    /// Canonical serialized transaction size in bytes.
+    pub serialized_size: u64,
+}
+
+/// Address balance and result counts on the canonical chain.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AddressSummary {
+    /// Address queried.
+    pub address: Address,
+    /// Sum of all currently unspent outputs for the address.
+    pub confirmed_balance: u128,
+    /// Confirmed balance excluding outputs currently reserved by mempool spends.
+    pub available_balance: u128,
+    /// Number of current unspent outputs.
+    pub utxo_count: u64,
+    /// Number of current unspent outputs not reserved by a mempool transaction.
+    pub available_utxo_count: u64,
+    /// Number of canonical-chain transactions that sent to or spent from this address.
+    pub history_count: u64,
+}
+
+/// One current unspent output belonging to an address.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AddressUtxo {
+    /// Output identifier.
+    pub outpoint: OutPoint,
+    /// Spendable value and destination.
+    pub output: TxOutput,
+    /// Height at which this output was created.
+    pub created_height: u64,
+    /// Whether this output was created by a coinbase.
+    pub coinbase: bool,
+    /// Whether a mempool transaction currently spends this output.
+    pub reserved_by_mempool: bool,
+}
+
+/// One canonical-chain transaction involving an address.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AddressActivity {
+    /// Transaction or coinbase identifier.
+    pub txid: Hash,
+    /// Canonical-chain height containing the transaction.
+    pub height: u64,
+    /// Whether this is a coinbase.
+    pub coinbase: bool,
+    /// Total value sent to this address by the transaction.
+    pub received: u128,
+    /// Total value this transaction spent from this address.
+    pub spent: u128,
+}
+
 /// A node-provided block skeleton; the miner supplies the coinbase and nonce.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BlockTemplate {
@@ -212,6 +331,44 @@ impl P2pClient {
     /// Requests a block template, optionally avoiding an unchanged response.
     pub fn get_template(&self, known_template_id: Option<Hash>) -> Result<Message, P2pError> {
         self.request(&Message::GetTemplate { known_template_id })
+    }
+
+    /// Requests the confirmed and available balance summary for an address.
+    pub fn get_address_summary(&self, address: Address) -> Result<Message, P2pError> {
+        self.request(&Message::GetAddressSummary { address })
+    }
+
+    /// Requests one page of unspent outputs for an address.
+    pub fn get_address_utxos(
+        &self,
+        address: Address,
+        offset: u64,
+        limit: u16,
+    ) -> Result<Message, P2pError> {
+        self.request(&Message::GetAddressUtxos {
+            address,
+            offset,
+            limit,
+        })
+    }
+
+    /// Requests one page of canonical-chain activity for an address.
+    pub fn get_address_history(
+        &self,
+        address: Address,
+        offset: u64,
+        limit: u16,
+    ) -> Result<Message, P2pError> {
+        self.request(&Message::GetAddressHistory {
+            address,
+            offset,
+            limit,
+        })
+    }
+
+    /// Requests the node's current unconfirmed mempool transactions.
+    pub fn get_mempool(&self) -> Result<Message, P2pError> {
+        self.request(&Message::GetMempool)
     }
 
     /// Submits a block to a peer.
