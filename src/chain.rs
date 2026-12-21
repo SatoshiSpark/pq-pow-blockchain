@@ -98,6 +98,7 @@ pub struct Blockchain {
     blocks: Vec<Block>,
     canonical_ids: Vec<Hash>,
     canonical_transactions: HashSet<Hash>,
+    canonical_transaction_heights: HashMap<Hash, u64>,
     tip: Option<Hash>,
     nodes: HashMap<Hash, BlockNode>,
     transaction_index: HashMap<Hash, StoredTransaction>,
@@ -118,6 +119,7 @@ impl Blockchain {
             blocks: Vec::new(),
             canonical_ids: Vec::new(),
             canonical_transactions: HashSet::new(),
+            canonical_transaction_heights: HashMap::new(),
             tip: None,
             nodes: HashMap::new(),
             transaction_index: HashMap::new(),
@@ -175,6 +177,15 @@ impl Blockchain {
     /// Whether a transaction is confirmed on the current best-work chain.
     pub fn is_transaction_on_best_chain(&self, txid: &Hash) -> bool {
         self.canonical_transactions.contains(txid)
+    }
+
+    /// Returns the canonical-chain confirmation count for a transaction.
+    ///
+    /// A transaction has one confirmation in the block that contains it.
+    /// Transactions outside the current best-work chain have no count.
+    pub fn transaction_confirmations(&self, txid: &Hash) -> Option<u64> {
+        let height = *self.canonical_transaction_heights.get(txid)?;
+        self.next_height().checked_sub(height)
     }
 
     /// Returns fork-choice metadata for a known block.
@@ -449,14 +460,19 @@ impl Blockchain {
         let mut path = Vec::new();
         let mut canonical_ids = Vec::new();
         let mut canonical_transactions = HashSet::new();
+        let mut canonical_transaction_heights = HashMap::new();
         let mut cursor = Some(tip);
         while let Some(id) = cursor {
             let node = self.nodes.get(&id).ok_or(ChainError::MissingParent)?;
             path.push(node.block.clone());
             canonical_ids.push(id);
-            canonical_transactions.insert(node.block.coinbase.txid()?);
+            let coinbase_id = node.block.coinbase.txid()?;
+            canonical_transactions.insert(coinbase_id);
+            canonical_transaction_heights.insert(coinbase_id, node.height);
             for transaction in &node.block.transactions {
-                canonical_transactions.insert(transaction.txid()?);
+                let txid = transaction.txid()?;
+                canonical_transactions.insert(txid);
+                canonical_transaction_heights.insert(txid, node.height);
             }
             cursor = node.parent;
         }
@@ -466,6 +482,7 @@ impl Blockchain {
         self.blocks = path;
         self.canonical_ids = canonical_ids;
         self.canonical_transactions = canonical_transactions;
+        self.canonical_transaction_heights = canonical_transaction_heights;
         self.tip = Some(tip);
         Ok(())
     }
@@ -732,6 +749,7 @@ mod tests {
         assert_eq!(chain.next_height(), 1);
         assert_eq!(chain.utxo_count(), 1);
         let coinbase_id = chain.blocks()[0].coinbase.txid().unwrap();
+        assert_eq!(chain.transaction_confirmations(&coinbase_id), Some(1));
         assert!(matches!(
             chain.get_transaction(&coinbase_id),
             Some(StoredTransaction::Coinbase(_))
@@ -793,12 +811,18 @@ mod tests {
             vec![],
         )
         .unwrap();
+        let winning_child_coinbase_id = winning_child.coinbase.txid().unwrap();
         winning_child.mine(&randomx, 1).unwrap();
         let winning_child_id = winning_child.block_id(&randomx).unwrap();
         let result = chain.append_at(winning_child, &randomx, 1).unwrap();
         assert!(result.is_best_chain);
         assert_eq!(chain.tip(), Some(winning_child_id));
         assert_eq!(chain.blocks().len(), 3);
+        assert_eq!(chain.transaction_confirmations(&coinbase_id), Some(3));
+        assert_eq!(
+            chain.transaction_confirmations(&winning_child_coinbase_id),
+            Some(1)
+        );
         assert_eq!(
             chain.utxo(&OutPoint {
                 transaction_id: coinbase_id,

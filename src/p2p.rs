@@ -142,6 +142,9 @@ pub enum Message {
     TransactionData {
         /// The transaction, if known.
         transaction: Option<StoredTransaction>,
+        /// Confirmations on the current best-work chain, including its own block.
+        /// `None` means the transaction is not confirmed on that chain.
+        confirmations: Option<u64>,
     },
     /// Request canonical best-work blocks starting at a height.
     GetBlocks {

@@ -19,6 +19,7 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 const DEFAULT_NODE: &str = "127.0.0.1:18444";
 const DEFAULT_BIND: &str = "127.0.0.1:8080";
 const BLOCKS_PER_PAGE: u64 = 20;
+const TRANSACTIONS_PER_PAGE: usize = 20;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
@@ -107,7 +108,10 @@ enum ExplorerError {
 enum Route {
     Home,
     Blocks {
-        start: u64,
+        before: Option<u64>,
+    },
+    Transactions {
+        cursor: Option<TransactionCursor>,
     },
     Block {
         hash: [u8; 32],
@@ -122,6 +126,24 @@ enum Route {
     },
     Mempool,
     NotFound,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TransactionCursor {
+    height: u64,
+    index: usize,
+}
+
+#[derive(Debug)]
+struct ConfirmedTransaction {
+    txid: [u8; 32],
+    block_id: [u8; 32],
+    kind: &'static str,
+    height: u64,
+    confirmations: u64,
+    input_count: usize,
+    output_count: usize,
+    encoded_size: usize,
 }
 
 impl Explorer {
@@ -165,7 +187,8 @@ impl Explorer {
     fn render_route(&self, route: Route) -> Result<String, ExplorerError> {
         match route {
             Route::Home => self.render_home(),
-            Route::Blocks { start } => self.render_blocks(start),
+            Route::Blocks { before } => self.render_blocks(before),
+            Route::Transactions { cursor } => self.render_transactions(cursor),
             Route::Block { hash } => self.render_block(hash),
             Route::Transaction { txid } => self.render_transaction(txid),
             Route::Address {
@@ -201,7 +224,7 @@ impl Explorer {
                 )
                 .unwrap();
                 let start = height.saturating_sub(9);
-                content.push_str(&self.block_table(start, height)?);
+                content.push_str(&self.block_table(start, height, height)?);
             }
             _ => content.push_str("<p>No blocks are known by this node yet.</p></section>"),
         }
@@ -211,49 +234,34 @@ impl Explorer {
         Ok(page("Explorer", &content))
     }
 
-    fn render_blocks(&self, start: u64) -> Result<String, ExplorerError> {
+    fn render_blocks(&self, before: Option<u64>) -> Result<String, ExplorerError> {
         let tip = self.tip()?;
         let Some(height) = tip.height else {
             return Ok(page("Blocks", "<p>This node has no blocks yet.</p>"));
         };
-        let end = start.saturating_add(BLOCKS_PER_PAGE - 1).min(height);
-        let mut content = self.block_table(start, end)?;
-        content.push_str("<nav class=\"pagination\">");
-        if start > 0 {
-            writeln!(
-                content,
-                "<a href=\"/blocks?start={}\">← Newer blocks</a>",
-                start.saturating_sub(BLOCKS_PER_PAGE)
-            )
-            .unwrap();
-        }
-        if end < height {
-            writeln!(
-                content,
-                "<a href=\"/blocks?start={}\">Older blocks →</a>",
-                end.saturating_add(1)
-            )
-            .unwrap();
-        }
-        content.push_str("</nav>");
+        let end = before.unwrap_or(height).min(height);
+        let start = end.saturating_sub(BLOCKS_PER_PAGE - 1);
+        let mut content = self.block_table(start, end, height)?;
+        content.push_str(&block_pagination(start, end, height));
         Ok(page("Canonical blocks", &content))
     }
 
-    fn block_table(&self, start: u64, end: u64) -> Result<String, ExplorerError> {
+    fn block_table(&self, start: u64, end: u64, tip_height: u64) -> Result<String, ExplorerError> {
         if end < start {
             return Ok("<p>No blocks in this range.</p>".into());
         }
         let mut content = String::from(
-            "<section class=\"card\"><h2>Canonical blocks</h2><table><thead><tr><th>Height</th><th>Block ID</th><th>Timestamp</th><th>Transactions</th></tr></thead><tbody>",
+            "<section class=\"card\"><h2>Confirmed blocks</h2><table><thead><tr><th>Height</th><th>Block ID</th><th>Confirmations</th><th>Timestamp</th><th>Transactions</th></tr></thead><tbody>",
         );
-        for height in start..=end {
+        for height in (start..=end).rev() {
             let Some(block) = self.canonical_block(height)? else {
                 continue;
             };
             let block_id = block.block_id(&self.randomx)?;
+            let confirmations = confirmations_at_height(height, tip_height);
             writeln!(
                 content,
-                "<tr><td>{height}</td><td><a href=\"/block?hash={}\"><code>{}</code></a></td><td>{}</td><td>{}</td></tr>",
+                "<tr><td>{height}</td><td><a href=\"/block?hash={}\"><code>{}</code></a></td><td>{confirmations}</td><td>{}</td><td>{}</td></tr>",
                 encode_hex(&block_id),
                 encode_hex(&block_id),
                 block.header.timestamp,
@@ -263,6 +271,103 @@ impl Explorer {
         }
         content.push_str("</tbody></table></section>");
         Ok(content)
+    }
+
+    fn render_transactions(
+        &self,
+        cursor: Option<TransactionCursor>,
+    ) -> Result<String, ExplorerError> {
+        let tip = self.tip()?;
+        let Some(tip_height) = tip.height else {
+            return Ok(page(
+                "Confirmed transactions",
+                "<p>This node has no confirmed transactions yet.</p>",
+            ));
+        };
+        let initial_cursor = cursor.unwrap_or(TransactionCursor {
+            height: tip_height,
+            index: 0,
+        });
+        let mut height = initial_cursor.height.min(tip_height);
+        let mut index = initial_cursor.index;
+        let mut entries = Vec::with_capacity(TRANSACTIONS_PER_PAGE);
+        let mut next_cursor = None;
+
+        'blocks: while let Some(block) = self.canonical_block(height)? {
+            let block_id = block.block_id(&self.randomx)?;
+            let transaction_count = block.transactions.len() + 1;
+            if index >= transaction_count {
+                if height == 0 {
+                    break;
+                }
+                height -= 1;
+                index = 0;
+                continue;
+            }
+
+            for transaction_index in index..transaction_count {
+                let row = confirmed_transaction_row(
+                    &block,
+                    block_id,
+                    height,
+                    tip_height,
+                    transaction_index,
+                )?;
+                entries.push(row);
+                if entries.len() == TRANSACTIONS_PER_PAGE {
+                    next_cursor = if transaction_index + 1 < transaction_count {
+                        Some(TransactionCursor {
+                            height,
+                            index: transaction_index + 1,
+                        })
+                    } else if height > 0 {
+                        Some(TransactionCursor {
+                            height: height - 1,
+                            index: 0,
+                        })
+                    } else {
+                        None
+                    };
+                    break 'blocks;
+                }
+            }
+            if height == 0 {
+                break;
+            }
+            height -= 1;
+            index = 0;
+        }
+
+        let mut content = String::from(
+            "<section class=\"card\"><p class=\"muted\">Newest first. Confirmations count the transaction's own block as confirmation 1.</p><table><thead><tr><th>Transaction ID</th><th>Type</th><th>Block height</th><th>Confirmations</th><th>Inputs</th><th>Outputs</th><th>Bytes</th></tr></thead><tbody>",
+        );
+        for entry in &entries {
+            writeln!(
+                content,
+                "<tr><td><a href=\"/tx?hash={}\"><code>{}</code></a></td><td>{}</td><td><a href=\"/block?hash={}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                encode_hex(&entry.txid),
+                encode_hex(&entry.txid),
+                entry.kind,
+                encode_hex(&entry.block_id),
+                entry.height,
+                entry.confirmations,
+                entry.input_count,
+                entry.output_count,
+                entry.encoded_size
+            )
+            .unwrap();
+        }
+        content.push_str("</tbody></table></section>");
+        if let Some(cursor) = next_cursor {
+            writeln!(
+                content,
+                "<nav class=\"pagination\" aria-label=\"Transaction pages\"><span></span><a class=\"page-link older\" href=\"/transactions?height={}&amp;index={}\"><span><strong>Older transactions</strong><small>Continue toward lower block heights</small></span><span aria-hidden=\"true\">→</span></a></nav>",
+                cursor.height,
+                cursor.index
+            )
+            .unwrap();
+        }
+        Ok(page("Confirmed transactions", &content))
     }
 
     fn render_block(&self, requested_id: [u8; 32]) -> Result<String, ExplorerError> {
@@ -285,14 +390,26 @@ impl Explorer {
                 "node returned a block whose ID does not match the request".into(),
             ));
         }
+        let confirmations = match self.tip()?.height {
+            Some(tip_height) if block.coinbase.height <= tip_height => {
+                match self.canonical_block(block.coinbase.height)? {
+                    Some(canonical) if canonical.block_id(&self.randomx)? == actual_id => {
+                        Some(confirmations_at_height(block.coinbase.height, tip_height))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let coinbase_id = block.coinbase.txid()?;
         let mut content = String::new();
         writeln!(
             content,
-            "<section class=\"card\"><h2>Header</h2><dl><dt>Block ID</dt><dd><code>{}</code></dd><dt>Version</dt><dd>{}</dd><dt>Height</dt><dd>{}</dd><dt>Previous block</dt><dd><a href=\"/block?hash={}\"><code>{}</code></a></dd><dt>Merkle root</dt><dd><code>{}</code></dd><dt>Timestamp (Unix seconds)</dt><dd>{}</dd><dt>Nonce</dt><dd>{}</dd><dt>Target</dt><dd><code>{}</code></dd><dt>Encoded size</dt><dd>{} bytes</dd></dl></section>",
+            "<section class=\"card\"><h2>Header</h2><dl><dt>Block ID</dt><dd><code>{}</code></dd><dt>Version</dt><dd>{}</dd><dt>Height</dt><dd>{}</dd><dt>Confirmations</dt><dd>{}</dd><dt>Previous block</dt><dd><a href=\"/block?hash={}\"><code>{}</code></a></dd><dt>Merkle root</dt><dd><code>{}</code></dd><dt>Timestamp (Unix seconds)</dt><dd>{}</dd><dt>Nonce</dt><dd>{}</dd><dt>Target</dt><dd><code>{}</code></dd><dt>Encoded size</dt><dd>{} bytes</dd></dl></section>",
             encode_hex(&actual_id),
             block.header.version,
             block.coinbase.height,
+            confirmation_status(confirmations),
             encode_hex(&block.header.previous_block),
             encode_hex(&block.header.previous_block),
             encode_hex(&block.header.merkle_root),
@@ -306,21 +423,25 @@ impl Explorer {
         content.push_str(&output_table(&block.coinbase.outputs));
         writeln!(
             content,
-            "<p>Coinbase transaction ID: <a href=\"/tx?hash={}\"><code>{}</code></a></p></section>",
+            "<p>Coinbase transaction ID: <a href=\"/tx?hash={}\"><code>{}</code></a></p><p>Confirmations: {}</p></section>",
             encode_hex(&coinbase_id),
-            encode_hex(&coinbase_id)
+            encode_hex(&coinbase_id),
+            confirmation_status(confirmations)
         )
         .unwrap();
-        content.push_str(&transaction_id_table(&block.transactions)?);
+        content.push_str(&transaction_id_table(&block.transactions, confirmations)?);
         Ok(page("Block", &content))
     }
 
     fn render_transaction(&self, txid: [u8; 32]) -> Result<String, ExplorerError> {
-        let stored = match self.client.get_transaction(txid)? {
+        let (stored, confirmations) = match self.client.get_transaction(txid)? {
             P2pMessage::TransactionData {
                 transaction: Some(transaction),
-            } => transaction,
-            P2pMessage::TransactionData { transaction: None } => {
+                confirmations,
+            } => (transaction, confirmations),
+            P2pMessage::TransactionData {
+                transaction: None, ..
+            } => {
                 return Ok(page(
                     "Transaction not found",
                     "<p>The node does not know this transaction ID.</p>",
@@ -340,8 +461,9 @@ impl Explorer {
                 }
                 writeln!(
                     content,
-                    "<section class=\"card\"><h2>Transaction</h2><p>ID: <code>{}</code></p><p>Encoded size: {} bytes</p><h3>Inputs ({})</h3>",
+                    "<section class=\"card\"><h2>Transaction</h2><p>ID: <code>{}</code></p><p>Confirmations: {}</p><p>Encoded size: {} bytes</p><h3>Inputs ({})</h3>",
                     encode_hex(&txid),
+                    confirmation_status(confirmations),
                     transaction.encoded_size()?,
                     transaction.inputs.len()
                 )
@@ -374,9 +496,10 @@ impl Explorer {
                 }
                 writeln!(
                     content,
-                    "<section class=\"card\"><h2>Coinbase</h2><p>ID: <code>{}</code></p><p>Height: {}</p>",
+                    "<section class=\"card\"><h2>Coinbase</h2><p>ID: <code>{}</code></p><p>Height: {}</p><p>Confirmations: {}</p>",
                     encode_hex(&txid),
-                    coinbase.height
+                    coinbase.height,
+                    confirmation_status(confirmations)
                 )
                 .unwrap();
                 content.push_str(&output_table(&coinbase.outputs));
@@ -392,6 +515,7 @@ impl Explorer {
         utxo_offset: u64,
         history_offset: u64,
     ) -> Result<String, ExplorerError> {
+        let tip_height = self.tip()?.height;
         let summary = match self.client.get_address_summary(address)? {
             P2pMessage::AddressSummaryData { summary } => summary,
             P2pMessage::Rejected { reason } => return Err(ExplorerError::Invalid(reason)),
@@ -458,7 +582,7 @@ impl Explorer {
         if history.is_empty() {
             content.push_str("<p>No confirmed activity on the current best-work chain.</p>");
         } else {
-            content.push_str(&activity_table(&history));
+            content.push_str(&activity_table(&history, tip_height));
         }
         content.push_str(&address_pagination(
             address,
@@ -481,11 +605,11 @@ impl Explorer {
         if transactions.is_empty() {
             content.push_str("<p>The node's mempool is empty.</p>");
         } else {
-            content.push_str("<p>Ordered by fee rate as supplied by this node. A zero fee is valid.</p><table><thead><tr><th>Transaction ID</th><th>Fee</th><th>Fee rate (atomic units/byte)</th><th>Serialized bytes</th></tr></thead><tbody>");
+            content.push_str("<p>Ordered by fee rate as supplied by this node. These transactions have zero confirmations; a zero fee is valid.</p><table><thead><tr><th>Transaction ID</th><th>Confirmations</th><th>Fee</th><th>Fee rate (atomic units/byte)</th><th>Serialized bytes</th></tr></thead><tbody>");
             for entry in transactions {
                 writeln!(
                     content,
-                    "<tr><td><a href=\"/tx?hash={}\"><code>{}</code></a></td><td>{}</td><td>{}/{}</td><td>{}</td></tr>",
+                    "<tr><td><a href=\"/tx?hash={}\"><code>{}</code></a></td><td>0</td><td>{}</td><td>{}/{}</td><td>{}</td></tr>",
                     encode_hex(&entry.txid),
                     encode_hex(&entry.txid),
                     format_coin_amount(entry.fee),
@@ -560,8 +684,28 @@ fn parse_route(url: &str) -> Result<Route, String> {
     match path {
         "/" => Ok(Route::Home),
         "/blocks" => Ok(Route::Blocks {
-            start: parse_u64(get("start"), 0, "start")?,
+            before: get("before")
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| "before must be a non-negative integer")?,
         }),
+        "/transactions" => {
+            let height = get("height");
+            let index = get("index");
+            let cursor = match (height, index) {
+                (None, None) => None,
+                (Some(height), Some(index)) => Some(TransactionCursor {
+                    height: height
+                        .parse()
+                        .map_err(|_| "height must be a non-negative integer")?,
+                    index: index
+                        .parse()
+                        .map_err(|_| "index must be a non-negative integer")?,
+                }),
+                _ => return Err("transaction pagination requires both height and index".into()),
+            };
+            Ok(Route::Transactions { cursor })
+        }
         "/block" => Ok(Route::Block {
             hash: parse_hash(get("hash").ok_or("block page requires hash")?)?,
         }),
@@ -685,15 +829,397 @@ fn format_address(address: Address) -> String {
 
 fn page(title: &str, content: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{}</style></head><body><header><h1><a href=\"/\">PQ PoW Explorer</a></h1><nav><a href=\"/\">Overview</a> · <a href=\"/blocks?start=0\">Blocks</a> · <a href=\"/mempool\">Mempool</a></nav><form action=\"/block\"><label>Block ID <input name=\"hash\" minlength=\"64\" maxlength=\"64\"></label><button>Search</button></form><form action=\"/tx\"><label>Transaction ID <input name=\"hash\" minlength=\"64\" maxlength=\"64\"></label><button>Search</button></form><form action=\"/address\"><label>Suite ID <input name=\"suite\" type=\"number\" min=\"32\" max=\"46\"></label><label>Public-key hash <input name=\"hash\" minlength=\"64\" maxlength=\"64\"></label><button>Address</button></form></header><main><h1>{}</h1>{}</main></body></html>",
-        escape_html(title),
-        CSS,
-        escape_html(title),
-        content
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{title}</title>
+  <style>{CSS}</style>
+  <script>{THEME_SCRIPT}</script>
+</head>
+<body>
+  <div class="site-shell">
+    <header class="site-header">
+      <div class="brand-row">
+        <a class="brand" href="/" aria-label="PQ PoW Explorer home">
+          <span class="brand-mark" aria-hidden="true">PQ</span>
+          <span>PQ PoW <span class="brand-subtitle">Explorer</span></span>
+        </a>
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle dark mode" aria-pressed="false">
+          <span aria-hidden="true">◐</span>
+          <span id="theme-label">Dark mode</span>
+        </button>
+      </div>
+      <nav class="primary-nav" aria-label="Main navigation">
+        <a href="/">Overview</a>
+        <a href="/blocks">Blocks</a>
+        <a href="/transactions">Transactions</a>
+        <a href="/mempool">Mempool</a>
+      </nav>
+      <div class="search-grid" aria-label="Search blockchain data">
+        <form class="search-form" action="/block">
+          <label for="search-block">Block ID</label>
+          <div class="search-control">
+            <input id="search-block" name="hash" placeholder="64-character block ID" minlength="64" maxlength="64" required>
+            <button type="submit">Find block</button>
+          </div>
+        </form>
+        <form class="search-form" action="/tx">
+          <label for="search-tx">Transaction ID</label>
+          <div class="search-control">
+            <input id="search-tx" name="hash" placeholder="64-character transaction ID" minlength="64" maxlength="64" required>
+            <button type="submit">Find transaction</button>
+          </div>
+        </form>
+        <form class="search-form address-search" action="/address">
+          <label for="search-suite">Address</label>
+          <div class="search-control">
+            <input id="search-suite" name="suite" type="number" min="32" max="46" placeholder="Suite" aria-label="Signature suite ID" required>
+            <input name="hash" placeholder="64-character public-key hash" minlength="64" maxlength="64" aria-label="Public-key hash" required>
+            <button type="submit">Find address</button>
+          </div>
+        </form>
+      </div>
+    </header>
+    <main>
+      <div class="page-heading"><p class="eyebrow">Proof of work · Post-quantum signatures</p><h1>{title}</h1></div>
+      {content}
+    </main>
+    <footer class="site-footer">Read-only explorer · Data supplied by the connected node</footer>
+  </div>
+</body>
+</html>"#,
+        title = escape_html(title),
+        CSS = CSS,
+        THEME_SCRIPT = THEME_SCRIPT,
+        content = content
     )
 }
 
-const CSS: &str = "body{font:16px system-ui,sans-serif;line-height:1.5;margin:0 auto;padding:1rem;max-width:1100px;color:#20242a;background:#f5f7fa}header,section.card{background:#fff;border:1px solid #d6dbe1;border-radius:8px;padding:1rem;margin:1rem 0}header h1{margin-top:0}nav{margin:.5rem 0}form{display:inline-flex;gap:.5rem;align-items:center;margin:.3rem .6rem .3rem 0;flex-wrap:wrap}input{max-width:28rem}table{border-collapse:collapse;width:100%;overflow-wrap:anywhere}th,td{text-align:left;vertical-align:top;padding:.5rem;border-bottom:1px solid #e1e4e8}code{overflow-wrap:anywhere}dt{font-weight:bold;margin-top:.4rem}dd{margin-left:0;overflow-wrap:anywhere}.muted{color:#5d6670}.pagination{display:flex;justify-content:space-between}";
+fn block_pagination(start: u64, end: u64, height: u64) -> String {
+    let mut content = String::from("<nav class=\"pagination\" aria-label=\"Block pages\">");
+    if end < height {
+        writeln!(
+            content,
+            "<a class=\"page-link newer\" href=\"/blocks?before={}\"><span aria-hidden=\"true\">←</span><span><strong>Newer blocks</strong><small>Higher block heights</small></span></a>",
+            end.saturating_add(BLOCKS_PER_PAGE).min(height)
+        )
+        .unwrap();
+    } else {
+        content.push_str("<span></span>");
+    }
+    if start > 0 {
+        writeln!(
+            content,
+            "<a class=\"page-link older\" href=\"/blocks?before={}\"><span><strong>Older blocks</strong><small>Lower block heights</small></span><span aria-hidden=\"true\">→</span></a>",
+            start - 1
+        )
+        .unwrap();
+    } else {
+        content.push_str("<span></span>");
+    }
+    content.push_str("</nav>");
+    content
+}
+
+fn confirmations_at_height(block_height: u64, tip_height: u64) -> u64 {
+    tip_height
+        .checked_sub(block_height)
+        .and_then(|depth| depth.checked_add(1))
+        .unwrap_or(0)
+}
+
+fn confirmation_status(confirmations: Option<u64>) -> String {
+    match confirmations {
+        Some(count) => format!("{count} (includes its block)"),
+        None => "0 (not confirmed on the current best-work chain)".into(),
+    }
+}
+
+fn confirmed_transaction_row(
+    block: &Block,
+    block_id: [u8; 32],
+    height: u64,
+    tip_height: u64,
+    index: usize,
+) -> Result<ConfirmedTransaction, ExplorerError> {
+    let confirmations = confirmations_at_height(height, tip_height);
+    if index == 0 {
+        Ok(ConfirmedTransaction {
+            txid: block.coinbase.txid()?,
+            block_id,
+            kind: "coinbase",
+            height,
+            confirmations,
+            input_count: 0,
+            output_count: block.coinbase.outputs.len(),
+            encoded_size: block.coinbase.encode()?.len(),
+        })
+    } else {
+        let transaction = block
+            .transactions
+            .get(index - 1)
+            .ok_or_else(|| ExplorerError::Invalid("block transaction index is invalid".into()))?;
+        Ok(ConfirmedTransaction {
+            txid: transaction.txid()?,
+            block_id,
+            kind: "ordinary",
+            height,
+            confirmations,
+            input_count: transaction.inputs.len(),
+            output_count: transaction.outputs.len(),
+            encoded_size: transaction.encoded_size()?,
+        })
+    }
+}
+
+const CSS: &str = r#"
+:root {
+  color-scheme: light;
+  --page: #f3f6fb;
+  --surface: #ffffff;
+  --surface-raised: #f8faff;
+  --text: #182230;
+  --muted: #64748b;
+  --border: #dce4ef;
+  --accent: #2459c4;
+  --accent-hover: #1948a6;
+  --accent-soft: #e9f0ff;
+  --code: #eef2f8;
+  --table-head: #f1f5fb;
+  --shadow: 0 12px 32px rgb(22 42 74 / 7%);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0c111b;
+  --surface: #151d2b;
+  --surface-raised: #1b2637;
+  --text: #e7edf7;
+  --muted: #a0aec2;
+  --border: #2b3a50;
+  --accent: #91b6ff;
+  --accent-hover: #b6ceff;
+  --accent-soft: #223553;
+  --code: #202c3f;
+  --table-head: #1c293b;
+  --shadow: 0 12px 32px rgb(0 0 0 / 24%);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --page: #0c111b;
+    --surface: #151d2b;
+    --surface-raised: #1b2637;
+    --text: #e7edf7;
+    --muted: #a0aec2;
+    --border: #2b3a50;
+    --accent: #91b6ff;
+    --accent-hover: #b6ceff;
+    --accent-soft: #223553;
+    --code: #202c3f;
+    --table-head: #1c293b;
+    --shadow: 0 12px 32px rgb(0 0 0 / 24%);
+  }
+}
+* { box-sizing: border-box; }
+html { min-width: 320px; scroll-behavior: smooth; }
+body {
+  min-height: 100vh;
+  margin: 0;
+  background:
+    radial-gradient(ellipse at 12% 0%, var(--accent-soft), transparent 34rem),
+    var(--page);
+  color: var(--text);
+  font: 15px/1.6 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { color: var(--accent-hover); text-decoration: underline; }
+a:focus-visible, button:focus-visible, input:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+.site-shell { width: min(1240px, calc(100% - 40px)); margin: 0 auto; }
+.site-header {
+  margin: 22px 0 34px;
+  padding: 22px 26px 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--shadow);
+}
+.brand-row, .primary-nav, .search-control, .pagination, .page-link {
+  display: flex;
+  align-items: center;
+}
+.brand-row { justify-content: space-between; gap: 18px; }
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--text);
+  font-size: 19px;
+  font-weight: 750;
+  letter-spacing: -.03em;
+}
+.brand:hover { color: var(--text); text-decoration: none; }
+.brand-mark {
+  display: grid;
+  width: 42px;
+  height: 42px;
+  place-items: center;
+  border-radius: 13px;
+  background: linear-gradient(145deg, #326ce0, #1d4297);
+  color: #fff;
+  font-size: 14px;
+  letter-spacing: .04em;
+}
+.brand-subtitle { color: var(--muted); font-weight: 550; }
+.theme-toggle, button {
+  min-height: 40px;
+  padding: 9px 13px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-raised);
+  color: var(--text);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease, transform .15s ease;
+}
+.theme-toggle { display: inline-flex; align-items: center; gap: 9px; }
+.theme-toggle:hover { border-color: var(--accent); background: var(--accent-soft); }
+button[type="submit"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+  white-space: nowrap;
+}
+button[type="submit"]:hover { border-color: var(--accent-hover); background: var(--accent-hover); }
+.primary-nav { gap: 8px; margin: 18px 0; padding: 5px 0 14px; border-bottom: 1px solid var(--border); }
+.primary-nav a { padding: 7px 12px; border-radius: 8px; color: var(--muted); font-weight: 650; }
+.primary-nav a:hover { background: var(--accent-soft); color: var(--accent); text-decoration: none; }
+.search-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.search-form { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-raised); }
+.search-form label { display: block; margin-bottom: 7px; color: var(--muted); font-size: 12px; font-weight: 750; letter-spacing: .07em; text-transform: uppercase; }
+.search-control { gap: 8px; }
+.search-control input { min-width: 0; width: 100%; }
+.address-search .search-control { flex-wrap: wrap; }
+.address-search input[name="suite"] { flex: 0 0 76px; }
+input {
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+input::placeholder { color: var(--muted); opacity: .8; }
+main { min-height: 40vh; }
+.page-heading { margin: 0 0 22px; }
+.page-heading h1 { margin: 0; font-size: clamp(26px, 4vw, 36px); line-height: 1.2; letter-spacing: -.04em; }
+.eyebrow { margin: 0 0 7px; color: var(--muted); font-size: 11px; font-weight: 800; letter-spacing: .13em; text-transform: uppercase; }
+section.card {
+  margin: 18px 0;
+  padding: 22px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+section.card h2 { margin: 0 0 15px; font-size: 19px; letter-spacing: -.02em; }
+section.card h3 { margin: 20px 0 9px; font-size: 15px; }
+section.card > :last-child { margin-bottom: 0; }
+.muted, .site-footer { color: var(--muted); }
+.site-footer { padding: 22px 0 32px; text-align: center; font-size: 13px; }
+table { display: block; width: 100%; overflow-x: auto; border-collapse: collapse; font-size: 13px; }
+thead { background: var(--table-head); }
+th, td { padding: 11px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+th { color: var(--muted); font-size: 11px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; }
+tbody tr:hover { background: var(--surface-raised); }
+td code, dd code, p code { overflow-wrap: anywhere; }
+code { padding: 2px 5px; border-radius: 5px; background: var(--code); color: var(--text); font: .9em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+dt { margin-top: 12px; color: var(--muted); font-size: 12px; font-weight: 750; }
+dd { margin: 3px 0 0; overflow-wrap: anywhere; }
+details { margin: 8px 0; }
+summary { color: var(--accent); cursor: pointer; font-weight: 650; }
+.pagination { justify-content: space-between; gap: 16px; margin: 18px 0 8px; }
+.page-link {
+  min-width: min(240px, 48%);
+  justify-content: space-between;
+  gap: 18px;
+  padding: 12px 15px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.page-link:hover { border-color: var(--accent); background: var(--accent-soft); text-decoration: none; }
+.page-link strong, .page-link small { display: block; }
+.page-link small { color: var(--muted); font-size: 11px; }
+.pagination > span { flex: 1; }
+@media (max-width: 900px) {
+  .search-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .site-shell { width: min(100% - 22px, 1240px); }
+  .site-header { margin: 11px 0 24px; padding: 16px; border-radius: 14px; }
+  .brand { font-size: 16px; }
+  .brand-mark { width: 36px; height: 36px; }
+  .primary-nav { gap: 2px; }
+  .primary-nav a { padding: 7px 9px; font-size: 13px; }
+  .search-control { align-items: stretch; flex-wrap: wrap; }
+  .search-control input { flex: 1 1 100%; }
+  .address-search input[name="suite"] { flex: 0 0 78px; }
+  .address-search input[name="hash"] { flex: 1 1 160px; }
+  section.card { padding: 16px; border-radius: 12px; }
+  .pagination { align-items: stretch; }
+  .page-link { min-width: 0; flex: 1; gap: 8px; padding: 10px; }
+  .page-link small { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
+}
+"#;
+
+const THEME_SCRIPT: &str = r#"
+(() => {
+  const storageKey = "pq-pow-explorer-theme";
+  let storedTheme = null;
+  try {
+    storedTheme = window.localStorage.getItem(storageKey);
+  } catch (error) {
+    console.warn("Could not read the saved explorer theme preference", error);
+  }
+  const initialTheme = storedTheme === "light" || storedTheme === "dark"
+    ? storedTheme
+    : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  document.documentElement.dataset.theme = initialTheme;
+  window.addEventListener("DOMContentLoaded", () => {
+    const button = document.getElementById("theme-toggle");
+    const label = document.getElementById("theme-label");
+    const applyTheme = (theme) => {
+      document.documentElement.dataset.theme = theme;
+      const dark = theme === "dark";
+      button.setAttribute("aria-pressed", String(dark));
+      button.setAttribute("aria-label", dark ? "Switch to light mode" : "Switch to dark mode");
+      label.textContent = dark ? "Light mode" : "Dark mode";
+    };
+    applyTheme(initialTheme);
+    button.addEventListener("click", () => {
+      const nextTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      applyTheme(nextTheme);
+      try {
+        window.localStorage.setItem(storageKey, nextTheme);
+      } catch (error) {
+        console.warn("Could not save the explorer theme preference", error);
+      }
+    });
+  });
+})();
+"#;
 
 fn output_table(outputs: &[pq_pow_blockchain::TxOutput]) -> String {
     let mut content = String::from(
@@ -715,18 +1241,22 @@ fn output_table(outputs: &[pq_pow_blockchain::TxOutput]) -> String {
     content
 }
 
-fn transaction_id_table(transactions: &[Transaction]) -> Result<String, ExplorerError> {
+fn transaction_id_table(
+    transactions: &[Transaction],
+    confirmations: Option<u64>,
+) -> Result<String, ExplorerError> {
     let mut content = String::from(
-        "<section class=\"card\"><h2>Transactions</h2><table><thead><tr><th>Index</th><th>Transaction ID</th><th>Inputs</th><th>Outputs</th><th>Bytes</th></tr></thead><tbody>",
+        "<section class=\"card\"><h2>Transactions</h2><table><thead><tr><th>Index</th><th>Transaction ID</th><th>Confirmations</th><th>Inputs</th><th>Outputs</th><th>Bytes</th></tr></thead><tbody>",
     );
     for (index, transaction) in transactions.iter().enumerate() {
         let txid = transaction.txid()?;
         writeln!(
             content,
-            "<tr><td>{}</td><td><a href=\"/tx?hash={}\"><code>{}</code></a></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td><a href=\"/tx?hash={}\"><code>{}</code></a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             index + 1,
             encode_hex(&txid),
             encode_hex(&txid),
+            confirmations.unwrap_or(0),
             transaction.inputs.len(),
             transaction.outputs.len(),
             transaction.encoded_size()?
@@ -771,14 +1301,17 @@ fn utxo_table(utxos: &[AddressUtxo]) -> String {
     content
 }
 
-fn activity_table(entries: &[AddressActivity]) -> String {
+fn activity_table(entries: &[AddressActivity], tip_height: Option<u64>) -> String {
     let mut content = String::from(
-        "<table><thead><tr><th>Height</th><th>Transaction ID</th><th>Type</th><th>Received</th><th>Spent</th></tr></thead><tbody>",
+        "<table><thead><tr><th>Height</th><th>Transaction ID</th><th>Confirmations</th><th>Type</th><th>Received</th><th>Spent</th></tr></thead><tbody>",
     );
     for activity in entries {
+        let confirmations = tip_height
+            .map(|tip| confirmations_at_height(activity.height, tip))
+            .unwrap_or(0);
         writeln!(
             content,
-            "<tr><td>{}</td><td><a href=\"/tx?hash={}\"><code>{}</code></a></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td><a href=\"/tx?hash={}\"><code>{}</code></a></td><td>{confirmations}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             activity.height,
             encode_hex(&activity.txid),
             encode_hex(&activity.txid),
@@ -864,12 +1397,27 @@ fn unexpected_response(response: P2pMessage) -> ExplorerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pq_pow_blockchain::{CoinbaseTransaction, TxOutput};
+    use std::{net::TcpListener, thread};
 
     #[test]
     fn explorer_routes_parse_hashes_and_pagination_safely() {
         assert_eq!(
-            parse_route("/blocks?start=40").unwrap(),
-            Route::Blocks { start: 40 }
+            parse_route("/blocks").unwrap(),
+            Route::Blocks { before: None }
+        );
+        assert_eq!(
+            parse_route("/blocks?before=40").unwrap(),
+            Route::Blocks { before: Some(40) }
+        );
+        assert_eq!(
+            parse_route("/transactions?height=40&index=3").unwrap(),
+            Route::Transactions {
+                cursor: Some(TransactionCursor {
+                    height: 40,
+                    index: 3
+                })
+            }
         );
         assert_eq!(
             parse_route(
@@ -886,9 +1434,171 @@ mod tests {
             }
         );
         assert!(parse_route("/tx?hash=bad").is_err());
-        assert!(parse_route("/blocks?start=-1").is_err());
-        assert!(parse_route("/blocks?start=1&start=2").is_err());
+        assert!(parse_route("/blocks?before=-1").is_err());
+        assert!(parse_route("/blocks?before=1&before=2").is_err());
+        assert!(parse_route("/transactions?height=4").is_err());
+        assert!(parse_route("/transactions?height=4&index=-1").is_err());
         assert!(parse_route("/address?suite=1&hash=0000000000000000000000000000000000000000000000000000000000000000").is_err());
+    }
+
+    #[test]
+    fn block_pagination_labels_follow_height_order() {
+        let links = block_pagination(20, 39, 99);
+        assert!(links.contains("Newer blocks</strong><small>Higher block heights"));
+        assert!(links.contains("href=\"/blocks?before=59\""));
+        assert!(links.contains("Older blocks</strong><small>Lower block heights"));
+        assert!(links.contains("href=\"/blocks?before=19\""));
+
+        let first_page = block_pagination(0, 19, 99);
+        assert!(first_page.contains("Newer blocks"));
+        assert!(!first_page.contains("Older blocks"));
+
+        let latest_page = block_pagination(80, 99, 99);
+        assert!(!latest_page.contains("Newer blocks"));
+        assert!(latest_page.contains("Older blocks"));
+    }
+
+    #[test]
+    fn confirmation_count_includes_the_transaction_block() {
+        assert_eq!(confirmations_at_height(0, 0), 1);
+        assert_eq!(confirmations_at_height(4, 8), 5);
+        assert_eq!(confirmations_at_height(9, 8), 0);
+    }
+
+    #[test]
+    fn confirmed_transaction_rows_include_coinbase_and_its_confirmation() {
+        let block = Block::new(
+            [0; 32],
+            4,
+            10,
+            [0xff; 32],
+            0,
+            pq_pow_blockchain::CoinbaseTransaction {
+                height: 4,
+                outputs: vec![pq_pow_blockchain::TxOutput {
+                    address: Address {
+                        suite: SignatureSuite::MlDsa44,
+                        public_key_hash: [1; 32],
+                    },
+                    amount: 1,
+                }],
+            },
+            vec![],
+        )
+        .unwrap();
+        let row = confirmed_transaction_row(&block, [2; 32], 4, 8, 0).unwrap();
+        assert_eq!(row.txid, block.coinbase.txid().unwrap());
+        assert_eq!(row.block_id, [2; 32]);
+        assert_eq!(row.kind, "coinbase");
+        assert_eq!(row.confirmations, 5);
+        assert_eq!(row.input_count, 0);
+        assert_eq!(row.output_count, 1);
+    }
+
+    #[test]
+    fn block_and_confirmed_transaction_pages_are_newest_first() {
+        let randomx = RandomXEngine::new(RANDOMX_KEY).unwrap();
+        let block0 = Block::new(
+            [0; 32],
+            0,
+            100,
+            [0xff; 32],
+            0,
+            CoinbaseTransaction {
+                height: 0,
+                outputs: vec![TxOutput {
+                    address: Address {
+                        suite: SignatureSuite::MlDsa44,
+                        public_key_hash: [1; 32],
+                    },
+                    amount: 1,
+                }],
+            },
+            vec![],
+        )
+        .unwrap();
+        let block0_id = block0.block_id(&randomx).unwrap();
+        let block1 = Block::new(
+            block0_id,
+            1,
+            101,
+            [0xff; 32],
+            0,
+            CoinbaseTransaction {
+                height: 1,
+                outputs: vec![TxOutput {
+                    address: Address {
+                        suite: SignatureSuite::MlDsa44,
+                        public_key_hash: [2; 32],
+                    },
+                    amount: 1,
+                }],
+            },
+            vec![],
+        )
+        .unwrap();
+        let block1_id = block1.block_id(&randomx).unwrap();
+        let coinbase0_id = block0.coinbase.txid().unwrap();
+        let coinbase1_id = block1.coinbase.txid().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            for expected_height in [None, Some(1), Some(0), None, Some(1), Some(0)] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = pq_pow_blockchain::p2p::read_message(&mut stream).unwrap();
+                let response = match (expected_height, request) {
+                    (None, P2pMessage::GetTip) => P2pMessage::Tip {
+                        network_id: *NETWORK_ID,
+                        height: Some(1),
+                        block_id: Some(block1_id),
+                        cumulative_work: "2".into(),
+                    },
+                    (
+                        Some(height),
+                        P2pMessage::GetBlocks {
+                            start_height,
+                            count: 1,
+                        },
+                    ) if start_height == height => P2pMessage::Blocks {
+                        start_height: height,
+                        blocks: vec![if height == 0 {
+                            block0.clone()
+                        } else {
+                            block1.clone()
+                        }],
+                    },
+                    (expected, actual) => {
+                        panic!("expected query at {expected:?}, received {actual:?}")
+                    }
+                };
+                pq_pow_blockchain::p2p::write_message(&mut stream, &response).unwrap();
+            }
+        });
+
+        let explorer = Explorer {
+            client: P2pClient::new(address),
+            randomx,
+        };
+        let (status, blocks) = explorer.render_url("/blocks");
+        assert_eq!(status, 200);
+        assert!(
+            blocks.find(&encode_hex(&block1_id)).unwrap()
+                < blocks.find(&encode_hex(&block0_id)).unwrap()
+        );
+        assert!(blocks.contains("<td>1</td>"));
+        assert!(blocks.contains("<td>2</td>"));
+
+        let (status, transactions) = explorer.render_url("/transactions");
+        assert_eq!(status, 200);
+        assert!(
+            transactions.find(&encode_hex(&coinbase1_id)).unwrap()
+                < transactions.find(&encode_hex(&coinbase0_id)).unwrap()
+        );
+        assert!(transactions.contains("<td>coinbase</td>"));
+        assert!(transactions.contains("<td>1</td><td>0</td><td>1</td>"));
+        assert!(transactions.contains("<td>2</td><td>0</td><td>1</td>"));
+        peer.join().unwrap();
     }
 
     #[test]
@@ -899,6 +1609,16 @@ mod tests {
         );
         assert_eq!(decode_component("a%26b+c").unwrap(), "a&b c");
         assert!(decode_component("%xz").is_err());
+    }
+
+    #[test]
+    fn explorer_pages_include_accessible_persistent_theme_toggle() {
+        let rendered = page("Overview", "<p>Node summary</p>");
+        assert!(rendered.contains("id=\"theme-toggle\""));
+        assert!(rendered.contains("aria-pressed=\"false\""));
+        assert!(rendered.contains("pq-pow-explorer-theme"));
+        assert!(rendered.contains(":root[data-theme=\"dark\"]"));
+        assert!(rendered.contains("<main>"));
     }
 
     #[test]

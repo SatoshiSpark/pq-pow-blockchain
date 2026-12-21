@@ -348,9 +348,10 @@ network's ID. Available pages:
 | Page | Contents |
 | --- | --- |
 | `/` | Network ID, selected tip, cumulative work, and recent canonical blocks. |
-| `/blocks?start=0` | Canonical blocks, 20 per page. |
-| `/block?hash=<64-hex-id>` | A known block's header, coinbase, transactions, and outputs; known side-branch blocks can be opened by ID. |
-| `/tx?hash=<64-hex-id>` | Transaction or coinbase details, inputs, outputs, public keys, and signatures. |
+| `/blocks` | Canonical blocks, newest height first, 20 per page. |
+| `/transactions` | Confirmed ordinary and coinbase transactions, newest first, 20 per page. |
+| `/block?hash=<64-hex-id>` | A known block's header, confirmation count, coinbase, transactions, and outputs; known side-branch blocks can be opened by ID. |
+| `/tx?hash=<64-hex-id>` | Transaction or coinbase details, confirmation count, inputs, outputs, public keys, and signatures. |
 | `/address?suite=32&hash=<64-hex-hash>` | Confirmed/available balance, UTXOs, and canonical activity, with independent 100-item pages. |
 | `/mempool` | Unconfirmed transactions in fee-rate order, including fees, exact fee-rate ratios, and sizes. |
 
@@ -359,7 +360,14 @@ suite-tagged address hashes. The UI follows the node's current canonical
 best-work chain, which may change after a reorganization. Address data is
 computed by scanning the chain on each request rather than from a persistent
 address index, so address pages can be slow on long histories. Blocks are
-fetched one at a time through the current P2P protocol.
+fetched one at a time through the current P2P protocol. Block heights increase
+with time: newer-block navigation moves to higher heights, while older-block
+navigation moves toward height zero. Confirmation counts include the block
+itself: a transaction in the current tip's block has one confirmation, and
+each later block adds one. Side-branch blocks and transactions not in the
+selected best-work chain show zero confirmations. The theme button follows the
+browser's light/dark preference by default and remembers your override in that
+browser.
 
 The default binding is loopback. `--bind` accepts a numeric socket address;
 binding elsewhere warns that there is no authentication or access control.
@@ -385,7 +393,7 @@ the address and mempool queries below.
 | `GetMempool` | Gets compact summaries of unconfirmed transactions in fee-rate order. | Current in-memory mempool; fetch full transaction details separately by ID. |
 | `GetBlocks { start_height, count }` | Gets canonical best-work blocks starting at a height. | `count` must be 1; this protocol version returns at most one block per request. |
 | `GetBlock { block_id }` | Looks up a block by its RandomX ID. | May return any validated known block, including a side-branch block. |
-| `GetTransaction { txid }` | Looks up a transaction or coinbase by ID. | Searches the mempool and validated block index. |
+| `GetTransaction { txid }` | Looks up a transaction or coinbase by ID. | Searches the mempool and validated block index; returns the canonical confirmation count when confirmed. |
 | `GetTemplate { known_template_id }` | Gets the current mining template. | May omit the template payload if the supplied template ID is unchanged. |
 | `SubmitTransaction { transaction }` | Validates and offers a transaction to the mempool. | Returns `Accepted` or `Rejected`; accepted transactions are relayed best-effort. |
 | `SubmitBlock { block }` | Fully validates and stores a block. | A valid side-branch block can be accepted without becoming the selected tip. |
@@ -594,14 +602,16 @@ generic peer may also respond with `Rejected { reason }` to an invalid request.
 | `GetMempool` | `MempoolData { transactions }` |
 | `GetBlocks { start_height, count }` | `Blocks { start_height, blocks }` |
 | `GetBlock { block_id }` | `BlockData { block }` |
-| `GetTransaction { txid }` | `TransactionData { transaction }` |
+| `GetTransaction { txid }` | `TransactionData { transaction, confirmations }` |
 | `GetTemplate { known_template_id }` | `TemplateData { template }` |
 | `SubmitTransaction { transaction }` | `Accepted` or `Rejected` |
 | `SubmitBlock { block }` | `Accepted` or `Rejected` |
 
 `GetBlocks` currently permits a count of one. `GetBlock` and `GetTransaction`
 return an optional value when the requested ID is unknown. A stored transaction
-is tagged as `ordinary` or `coinbase`. `Accepted` includes an object type, ID,
+is tagged as `ordinary` or `coinbase`. Transaction confirmation counts include
+the containing block; transactions outside the current best-work chain report
+no count. `Accepted` includes an object type, ID,
 optional block height and chainwork, optional best-tip status, and best-effort
 relay failures. Address query page limits are validated and capped at 100;
 their counts and activity include only the selected canonical chain.
@@ -649,5 +659,5 @@ passphrases, tampering, key labels and suites, file overwrite protection,
 transaction construction, fee-rate sizing, and zero fees. Node integration
 tests cover address summary/UTXO/history pages, mempool reservations, invalid
 page limits, and zero-fee transaction relay and mining. Explorer and wallet
-CLI tests cover route/input validation, HTML escaping, address parsing, and
-explicit zero-fee options.
+CLI tests cover route/input validation, newest-first pagination, confirmation
+count semantics, HTML escaping, address parsing, and explicit zero-fee options.

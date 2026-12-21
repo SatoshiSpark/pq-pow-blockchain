@@ -710,6 +710,7 @@ impl Node {
             }),
             Message::GetTransaction { txid } => Ok(Message::TransactionData {
                 transaction: self.get_transaction(&txid),
+                confirmations: self.chain.transaction_confirmations(&txid),
             }),
             Message::GetBlocks {
                 start_height,
@@ -1173,7 +1174,16 @@ mod tests {
         assert!(matches!(
             transaction_response,
             Message::TransactionData {
-                transaction: Some(StoredTransaction::Ordinary(_))
+                transaction: Some(StoredTransaction::Ordinary(_)),
+                confirmations: None,
+            }
+        ));
+        assert!(matches!(
+            node.handle_message(Message::GetTransaction { txid: coinbase_id })
+                .unwrap(),
+            Message::TransactionData {
+                transaction: Some(StoredTransaction::Coinbase(_)),
+                confirmations: Some(1),
             }
         ));
         let Message::TemplateData {
@@ -1187,7 +1197,7 @@ mod tests {
         assert_eq!(template.candidates[0].txid, txid);
         assert_eq!(template.candidates[0].fee, 0);
         let payout = crate::miner::WeightedPayoutProvider::new(vec![(miner_address, 1)]).unwrap();
-        let zero_fee_block = crate::miner::build_candidate_block(&template, &payout).unwrap();
+        let mut zero_fee_block = crate::miner::build_candidate_block(&template, &payout).unwrap();
         assert_eq!(zero_fee_block.transactions.len(), 1);
         assert_eq!(zero_fee_block.coinbase.outputs[0].amount, BLOCK_SUBSIDY);
         assert!(matches!(
@@ -1236,9 +1246,21 @@ mod tests {
         ));
         relay_thread.join().unwrap();
 
+        zero_fee_block.mine(&node.randomx, 1).unwrap();
+        let confirmed_block_id = zero_fee_block.block_id(&node.randomx).unwrap();
+        node.submit_block(zero_fee_block).unwrap();
+        assert!(matches!(
+            node.handle_message(Message::GetTransaction { txid })
+                .unwrap(),
+            Message::TransactionData {
+                transaction: Some(StoredTransaction::Ordinary(_)),
+                confirmations: Some(1),
+            }
+        ));
+
         drop(node);
         let reloaded = Node::open(&directory, params, RANDOMX_KEY).unwrap();
-        assert_eq!(reloaded.chain().tip(), Some(accepted.block_id));
+        assert_eq!(reloaded.chain().tip(), Some(confirmed_block_id));
         assert_eq!(reloaded.get_block(&accepted.block_id), Some(&block));
         assert!(matches!(
             reloaded.chain().get_transaction(&coinbase_id),
