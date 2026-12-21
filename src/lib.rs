@@ -9,6 +9,7 @@
 pub mod block;
 pub mod chain;
 pub mod crypto;
+pub mod miner;
 pub mod node;
 pub mod p2p;
 pub mod storage;
@@ -16,11 +17,15 @@ pub mod transaction;
 
 pub use block::{
     Block, BlockHeader, CoinbaseTransaction, NETWORK_ID, NETWORK_ID_LABEL, RandomXEngine,
+    RandomXMode,
 };
 pub use chain::{BlockAcceptance, Blockchain, ChainError, ConsensusParams, StoredTransaction};
 pub use crypto::{Address, Hash, KeyPair, SignatureSuite};
+pub use miner::{
+    MinerError, PayoutProvider, WeightedPayoutProvider, build_candidate_block, run_miner,
+};
 pub use node::{MempoolSelection, Node, NodeError};
-pub use p2p::{Message as P2pMessage, P2pClient, P2pError};
+pub use p2p::{BlockTemplate, Message as P2pMessage, P2pClient, P2pError, TemplateTransaction};
 pub use storage::{BlockStore, StoreError};
 pub use transaction::{
     AmountError, BASE_UNITS_PER_COIN, DECIMAL_PLACES, OutPoint, Transaction, TxInput, TxOutput,

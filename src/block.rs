@@ -4,7 +4,7 @@ use crate::{
     crypto::Hash,
     transaction::{Transaction, TransactionError, TxOutput, domain_hash},
 };
-use randomx_rs::{RandomXCache, RandomXFlag, RandomXVM};
+use randomx_rs::{RandomXCache, RandomXDataset, RandomXFlag, RandomXVM};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use thiserror::Error;
@@ -201,17 +201,38 @@ pub struct RandomXEngine {
     vm: RandomXVM,
 }
 
+/// Memory configuration for RandomX hashing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RandomXMode {
+    /// Use the smaller cache-backed mode, suitable for validating nodes.
+    Light,
+    /// Allocate the full RandomX dataset for faster mining.
+    Full,
+}
+
 impl RandomXEngine {
     /// Initializes a light-mode RandomX VM from the chain's agreed seed key.
     pub fn new(key: &[u8]) -> Result<Self, BlockError> {
+        Self::new_with_mode(key, RandomXMode::Light)
+    }
+
+    /// Initializes a RandomX VM using the requested memory mode.
+    pub fn new_with_mode(key: &[u8], mode: RandomXMode) -> Result<Self, BlockError> {
         if key.is_empty() {
             return Err(BlockError::RandomX("RandomX key must not be empty".into()));
         }
-        let flags = RandomXFlag::FLAG_DEFAULT;
+        let flags = RandomXFlag::get_recommended_flags();
         let cache = RandomXCache::new(flags, key)
             .map_err(|error| BlockError::RandomX(error.to_string()))?;
-        let vm = RandomXVM::new(flags, Some(cache), None)
-            .map_err(|error| BlockError::RandomX(error.to_string()))?;
+        let vm = match mode {
+            RandomXMode::Light => RandomXVM::new(flags, Some(cache), None),
+            RandomXMode::Full => {
+                let dataset = RandomXDataset::new(RandomXFlag::FLAG_DEFAULT, cache, 0)
+                    .map_err(|error| BlockError::RandomX(error.to_string()))?;
+                RandomXVM::new(flags | RandomXFlag::FLAG_FULL_MEM, None, Some(dataset))
+            }
+        }
+        .map_err(|error| BlockError::RandomX(error.to_string()))?;
         Ok(Self { vm })
     }
 

@@ -12,12 +12,14 @@ use num_bigint::BigUint;
 use thiserror::Error;
 
 use crate::{
-    block::{Block, BlockError, NETWORK_ID, RANDOMX_KEY, RandomXEngine},
+    block::{
+        BLOCK_SUBSIDY, Block, BlockError, MAX_BLOCK_SIZE, NETWORK_ID, RANDOMX_KEY, RandomXEngine,
+    },
     chain::{BlockAcceptance, Blockchain, ChainError, ConsensusParams, StoredTransaction},
     crypto::Hash,
     p2p::{
-        MAX_BLOCKS_PER_RESPONSE, MAX_PEERS_PER_RESPONSE, Message, P2pClient, P2pError,
-        read_message, write_message,
+        BlockTemplate, MAX_BLOCKS_PER_RESPONSE, MAX_PEERS_PER_RESPONSE, Message, P2pClient,
+        P2pError, TemplateTransaction, read_message, write_message,
     },
     storage::{BlockStore, StoreError},
     transaction::{OutPoint, Transaction},
@@ -27,6 +29,7 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_KNOWN_PEERS: usize = 64;
 /// Maximum number of transactions retained in the in-memory mempool.
 pub const MAX_MEMPOOL_TRANSACTIONS: usize = 64;
+const TEMPLATE_NON_TRANSACTION_RESERVE: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 struct MempoolEntry {
@@ -118,6 +121,27 @@ impl Node {
         &self,
         max_bytes: usize,
     ) -> Result<MempoolSelection, NodeError> {
+        let mut selection = MempoolSelection {
+            transactions: Vec::new(),
+            total_fees: 0,
+            encoded_size: 0,
+        };
+        for candidate in self.mempool_candidates(max_bytes) {
+            selection.total_fees = selection
+                .total_fees
+                .checked_add(candidate.fee)
+                .ok_or(ChainError::AmountOverflow)?;
+            selection.encoded_size = selection
+                .encoded_size
+                .checked_add(candidate.serialized_size as usize + 4)
+                .ok_or(BlockError::EncodingSizeOverflow)?;
+            selection.transactions.push(candidate.transaction);
+        }
+        Ok(selection)
+    }
+
+    /// Returns fee-ranked mempool candidates that fit the supplied byte budget.
+    pub fn mempool_candidates(&self, max_bytes: usize) -> Vec<TemplateTransaction> {
         let mut entries: Vec<_> = self.mempool.iter().collect();
         entries.sort_by(|(left_id, left), (right_id, right)| {
             compare_fee_rate(
@@ -129,30 +153,63 @@ impl Node {
             .then_with(|| left_id.cmp(right_id))
         });
 
-        let mut selection = MempoolSelection {
-            transactions: Vec::new(),
-            total_fees: 0,
-            encoded_size: 0,
-        };
-        for (_, entry) in entries {
-            let entry_size = entry
-                .serialized_size
-                .checked_add(4)
-                .ok_or(BlockError::EncodingSizeOverflow)?;
-            if entry_size > max_bytes.saturating_sub(selection.encoded_size) {
+        let mut candidates = Vec::new();
+        let mut used_bytes = 0usize;
+        for (txid, entry) in entries {
+            let Some(entry_size) = entry.serialized_size.checked_add(4) else {
+                continue;
+            };
+            if entry_size > max_bytes.saturating_sub(used_bytes) {
                 continue;
             }
-            selection.total_fees = selection
-                .total_fees
-                .checked_add(entry.fee)
-                .ok_or(ChainError::AmountOverflow)?;
-            selection.encoded_size = selection
-                .encoded_size
-                .checked_add(entry_size)
-                .ok_or(BlockError::EncodingSizeOverflow)?;
-            selection.transactions.push(entry.transaction.clone());
+            used_bytes += entry_size;
+            candidates.push(TemplateTransaction {
+                txid: *txid,
+                transaction: entry.transaction.clone(),
+                fee: entry.fee,
+                serialized_size: entry.serialized_size as u64,
+            });
         }
-        Ok(selection)
+        candidates
+    }
+
+    /// Builds the current template skeleton with fee-ranked candidate transactions.
+    pub fn block_template(&self) -> Result<BlockTemplate, NodeError> {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| ChainError::SystemClock)?
+            .as_secs()
+            .max(
+                self.chain
+                    .blocks()
+                    .last()
+                    .map_or(0, |parent| parent.header.timestamp),
+            );
+        let candidates = self
+            .mempool_candidates(MAX_BLOCK_SIZE.saturating_sub(TEMPLATE_NON_TRANSACTION_RESERVE));
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"pq-pow-blockchain/block-template/v1");
+        hasher.update(&*NETWORK_ID);
+        hasher.update(&self.chain.tip().unwrap_or([0; 32]));
+        hasher.update(&self.chain.next_height().to_le_bytes());
+        let target = self.chain.expected_target_for_next()?;
+        hasher.update(&target);
+        for candidate in &candidates {
+            hasher.update(&candidate.txid);
+            hasher.update(&candidate.fee.to_le_bytes());
+            hasher.update(&candidate.serialized_size.to_le_bytes());
+        }
+        Ok(BlockTemplate {
+            network_id: *NETWORK_ID,
+            template_id: *hasher.finalize().as_bytes(),
+            height: self.chain.next_height(),
+            previous_block: self.chain.tip().unwrap_or([0; 32]),
+            timestamp,
+            target,
+            candidates,
+            max_block_size: MAX_BLOCK_SIZE as u64,
+            subsidy: BLOCK_SUBSIDY,
+        })
     }
 
     /// Adds a peer address for best-effort block/transaction relaying.
@@ -427,6 +484,13 @@ impl Node {
                     .take(MAX_PEERS_PER_RESPONSE)
                     .collect(),
             }),
+            Message::GetTemplate { known_template_id } => {
+                let template = self.block_template()?;
+                let unchanged = known_template_id == Some(template.template_id);
+                Ok(Message::TemplateData {
+                    template: (!unchanged).then_some(template),
+                })
+            }
             Message::GetBlock { block_id } => Ok(Message::BlockData {
                 block: self.chain.get_block(&block_id).cloned(),
             }),
@@ -775,14 +839,21 @@ mod tests {
                 client.get_block(block_id).unwrap(),
                 client.send_transaction(transaction).unwrap(),
                 client.get_transaction(txid).unwrap(),
+                client.get_template(None).unwrap(),
             )
         });
-        for _ in 0..5 {
+        for _ in 0..6 {
             let (mut stream, _) = listener.accept().unwrap();
             node.handle_stream(&mut stream).unwrap();
         }
-        let (tip, peers, block_response, accepted_transaction, transaction_response) =
-            request_thread.join().unwrap();
+        let (
+            tip,
+            peers,
+            block_response,
+            accepted_transaction,
+            transaction_response,
+            template_response,
+        ) = request_thread.join().unwrap();
         assert!(matches!(
             tip,
             Message::Tip {
@@ -809,6 +880,23 @@ mod tests {
             Message::TransactionData {
                 transaction: Some(StoredTransaction::Ordinary(_))
             }
+        ));
+        let Message::TemplateData {
+            template: Some(template),
+        } = template_response
+        else {
+            panic!("expected full block template");
+        };
+        assert_eq!(template.network_id, *NETWORK_ID);
+        assert_eq!(template.candidates.len(), 1);
+        assert_eq!(template.candidates[0].txid, txid);
+        assert_eq!(template.candidates[0].fee, 0);
+        assert!(matches!(
+            node.handle_message(Message::GetTemplate {
+                known_template_id: Some(template.template_id),
+            })
+            .unwrap(),
+            Message::TemplateData { template: None }
         ));
         assert_eq!(node.mempool_len(), 1);
 

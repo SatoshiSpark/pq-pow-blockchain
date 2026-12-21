@@ -109,6 +109,34 @@ another terminal with:
 cargo run -- --node ./pq-pow-data-b 127.0.0.1:18445 127.0.0.1:18444
 ```
 
+Run the standalone solo miner against a node you control:
+
+```sh
+cargo run --release --bin miner -- \
+  --node 127.0.0.1:18444 \
+  --payout 32:<64-hex-character-public-key-hash> \
+  --threads 1 \
+  --randomx-mode light
+```
+
+`--payout` uses the existing suite-tagged address semantics: a standardized
+signature-suite wire ID (`32`–`46`), a 32-byte public-key hash (not the public
+key), and an optional positive integer weight. Repeat the option for multiple
+payout addresses, for example `--payout 32:<hash>:2 --payout 33:<hash>:1`.
+Weights split the coinbase exactly, with any indivisible remainder assigned in
+argument order. The miner obtains the node's fee-rate-ranked candidate list,
+chooses the coinbase outputs, builds the Merkle root, and may omit transactions
+that do not fit. The node still independently validates every submitted block.
+The CLI accepts hashes produced by the existing address/key API; it does not
+create or manage wallet keys.
+
+RandomX light mode is the default. Full mode uses substantially more memory
+and is limited to one worker because this RandomX wrapper cannot safely share a
+dataset between workers. Each light-mode worker also initializes its own
+RandomX engine. The miner holds its transaction set stable while the parent
+block is unchanged, avoiding continuous restarts as the mempool changes; it
+refreshes the template when a new parent is available.
+
 The crate API can also be embedded:
 
 1. Generate a `KeyPair` for a `SignatureSuite`, then obtain its `Address`.

@@ -43,6 +43,16 @@ pub enum Message {
         /// Addresses, capped by [`MAX_PEERS_PER_RESPONSE`].
         peers: Vec<SocketAddr>,
     },
+    /// Ask for a block template, optionally reusing a known template ID.
+    GetTemplate {
+        /// Previous template ID; the node may respond without resending candidates.
+        known_template_id: Option<Hash>,
+    },
+    /// Template response. `None` means the supplied template ID is still current.
+    TemplateData {
+        /// Current template, omitted when unchanged.
+        template: Option<BlockTemplate>,
+    },
     /// Best-work tip information; an empty node returns no height or ID.
     Tip {
         /// Public identifier of the consensus network.
@@ -120,6 +130,42 @@ pub enum Message {
     },
 }
 
+/// One validated mempool transaction offered for block construction.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TemplateTransaction {
+    /// Transaction identifier.
+    pub txid: Hash,
+    /// Candidate transaction.
+    pub transaction: Transaction,
+    /// Input value minus output value.
+    pub fee: u128,
+    /// Canonical serialized transaction size in bytes.
+    pub serialized_size: u64,
+}
+
+/// A node-provided block skeleton; the miner supplies the coinbase and nonce.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BlockTemplate {
+    /// Consensus network identifier.
+    pub network_id: Hash,
+    /// Stable identifier for this parent and candidate set; excludes timestamp.
+    pub template_id: Hash,
+    /// Height to mine.
+    pub height: u64,
+    /// Current best-work parent, or all zeroes for a root block.
+    pub previous_block: Hash,
+    /// Suggested Unix timestamp.
+    pub timestamp: u64,
+    /// Required target.
+    pub target: Hash,
+    /// Fee-ranked transactions; the miner may omit candidates.
+    pub candidates: Vec<TemplateTransaction>,
+    /// Maximum encoded block size.
+    pub max_block_size: u64,
+    /// Fixed subsidy before included transaction fees.
+    pub subsidy: u128,
+}
+
 /// Errors while framing or communicating with a peer.
 #[derive(Debug, Error)]
 pub enum P2pError {
@@ -161,6 +207,11 @@ impl P2pClient {
     /// Asks a peer for its current best-work tip.
     pub fn get_tip(&self) -> Result<Message, P2pError> {
         self.request(&Message::GetTip)
+    }
+
+    /// Requests a block template, optionally avoiding an unchanged response.
+    pub fn get_template(&self, known_template_id: Option<Hash>) -> Result<Message, P2pError> {
+        self.request(&Message::GetTemplate { known_template_id })
     }
 
     /// Submits a block to a peer.
