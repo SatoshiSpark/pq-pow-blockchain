@@ -1,0 +1,956 @@
+//! Persistent node state, mempool, and TCP peer serving/synchronization.
+
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashSet},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    path::Path,
+    time::Duration,
+};
+
+use num_bigint::BigUint;
+use thiserror::Error;
+
+use crate::{
+    block::{Block, BlockError, NETWORK_ID, RANDOMX_KEY, RandomXEngine},
+    chain::{BlockAcceptance, Blockchain, ChainError, ConsensusParams, StoredTransaction},
+    crypto::Hash,
+    p2p::{
+        MAX_BLOCKS_PER_RESPONSE, MAX_PEERS_PER_RESPONSE, Message, P2pClient, P2pError,
+        read_message, write_message,
+    },
+    storage::{BlockStore, StoreError},
+    transaction::{OutPoint, Transaction},
+};
+
+const PEER_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_KNOWN_PEERS: usize = 64;
+/// Maximum number of transactions retained in the in-memory mempool.
+pub const MAX_MEMPOOL_TRANSACTIONS: usize = 64;
+
+#[derive(Clone, Debug)]
+struct MempoolEntry {
+    transaction: Transaction,
+    fee: u128,
+    serialized_size: usize,
+}
+
+/// A fee-rate-ordered set of transactions suitable for a block template.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MempoolSelection {
+    /// Transactions ordered by descending fee per serialized byte.
+    pub transactions: Vec<Transaction>,
+    /// Sum of fees that the block's coinbase must claim for these transactions.
+    pub total_fees: u128,
+    /// Encoded ordinary-transaction section size, including per-item length prefixes.
+    pub encoded_size: usize,
+}
+
+/// A persistent blockchain node with a mempool and configured peers.
+pub struct Node {
+    chain: Blockchain,
+    randomx: RandomXEngine,
+    store: BlockStore,
+    mempool: BTreeMap<Hash, MempoolEntry>,
+    mempool_spent: HashSet<OutPoint>,
+    peers: Vec<SocketAddr>,
+}
+
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("chain_height", &self.chain.next_height())
+            .field("tip", &self.chain.tip())
+            .field("mempool_size", &self.mempool.len())
+            .field("peer_count", &self.peers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Node {
+    /// Opens a node's block archive and reconstructs all indexes/state by
+    /// revalidating its saved blocks.
+    pub fn open(
+        directory: impl AsRef<Path>,
+        params: ConsensusParams,
+        randomx_key: &[u8],
+    ) -> Result<Self, NodeError> {
+        let store = BlockStore::open(directory)?;
+        let randomx = RandomXEngine::new(randomx_key)?;
+        let mut chain = Blockchain::new(params);
+        for block in store.load_all()? {
+            chain.append(block, &randomx)?;
+        }
+        Ok(Self {
+            chain,
+            randomx,
+            store,
+            mempool: BTreeMap::new(),
+            mempool_spent: HashSet::new(),
+            peers: Vec::new(),
+        })
+    }
+
+    /// Opens a node using this project's fixed prototype RandomX key.
+    pub fn open_default(
+        directory: impl AsRef<Path>,
+        params: ConsensusParams,
+    ) -> Result<Self, NodeError> {
+        Self::open(directory, params, RANDOMX_KEY)
+    }
+
+    /// Returns read-only access to the validated chain.
+    pub fn chain(&self) -> &Blockchain {
+        &self.chain
+    }
+
+    /// Returns the number of unconfirmed transactions in the mempool.
+    pub fn mempool_len(&self) -> usize {
+        self.mempool.len()
+    }
+
+    /// Selects transactions greedily by descending fee per serialized byte.
+    ///
+    /// `max_bytes` applies to the ordinary-transaction section only and
+    /// includes each transaction's four-byte block length prefix. Callers must
+    /// reserve space for the block header and coinbase separately.
+    pub fn select_mempool_transactions(
+        &self,
+        max_bytes: usize,
+    ) -> Result<MempoolSelection, NodeError> {
+        let mut entries: Vec<_> = self.mempool.iter().collect();
+        entries.sort_by(|(left_id, left), (right_id, right)| {
+            compare_fee_rate(
+                right.fee,
+                right.serialized_size,
+                left.fee,
+                left.serialized_size,
+            )
+            .then_with(|| left_id.cmp(right_id))
+        });
+
+        let mut selection = MempoolSelection {
+            transactions: Vec::new(),
+            total_fees: 0,
+            encoded_size: 0,
+        };
+        for (_, entry) in entries {
+            let entry_size = entry
+                .serialized_size
+                .checked_add(4)
+                .ok_or(BlockError::EncodingSizeOverflow)?;
+            if entry_size > max_bytes.saturating_sub(selection.encoded_size) {
+                continue;
+            }
+            selection.total_fees = selection
+                .total_fees
+                .checked_add(entry.fee)
+                .ok_or(ChainError::AmountOverflow)?;
+            selection.encoded_size = selection
+                .encoded_size
+                .checked_add(entry_size)
+                .ok_or(BlockError::EncodingSizeOverflow)?;
+            selection.transactions.push(entry.transaction.clone());
+        }
+        Ok(selection)
+    }
+
+    /// Adds a peer address for best-effort block/transaction relaying.
+    pub fn add_peer(&mut self, address: SocketAddr) -> Result<(), NodeError> {
+        if self.peers.contains(&address) {
+            return Ok(());
+        }
+        if self.peers.len() == MAX_KNOWN_PEERS {
+            return Err(NodeError::PeerLimitReached);
+        }
+        self.peers.push(address);
+        Ok(())
+    }
+
+    /// Returns configured and discovered peer addresses.
+    pub fn peer_addresses(&self) -> &[SocketAddr] {
+        &self.peers
+    }
+
+    /// Queries one peer for candidate addresses and adds routable, unique peers.
+    pub fn discover_from(&mut self, address: SocketAddr) -> Result<usize, NodeError> {
+        let response = P2pClient::new(address).request(&Message::GetPeers)?;
+        let Message::Peers { network_id, peers } = response else {
+            return Err(NodeError::UnexpectedPeerResponse(
+                "peer returned a non-peer-list response".into(),
+            ));
+        };
+        if network_id != *NETWORK_ID {
+            return Err(NodeError::NetworkMismatch {
+                expected: *NETWORK_ID,
+                actual: network_id,
+            });
+        }
+        if peers.len() > MAX_PEERS_PER_RESPONSE {
+            return Err(NodeError::UnexpectedPeerResponse(
+                "peer exceeded the address-list limit".into(),
+            ));
+        }
+        let mut added = 0;
+        for peer in peers {
+            if peer != address && is_public_peer(peer) && !self.peers.contains(&peer) {
+                if self.peers.len() == MAX_KNOWN_PEERS {
+                    break;
+                }
+                self.peers.push(peer);
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    /// Fully validates and persists a block, then updates canonical state if
+    /// this block's branch has strictly more cumulative work.
+    pub fn submit_block(&mut self, block: Block) -> Result<BlockAcceptance, NodeError> {
+        self.accept_block(block)
+            .map(|(acceptance, _new)| acceptance)
+    }
+
+    /// Validates and places a transaction into the in-memory mempool.
+    pub fn submit_transaction(&mut self, transaction: Transaction) -> Result<Hash, NodeError> {
+        let could_replace = transaction
+            .inputs
+            .iter()
+            .any(|input| self.mempool_spent.contains(&input.previous_output));
+        if self.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS && !could_replace {
+            return Err(NodeError::MempoolFull);
+        }
+        let (txid, fee, serialized_size) =
+            self.chain.validate_transaction_with_fee(&transaction)?;
+        if self.chain.is_transaction_on_best_chain(&txid) || self.mempool.contains_key(&txid) {
+            return Err(NodeError::AlreadyKnownTransaction);
+        }
+
+        let transaction_inputs: HashSet<_> = transaction
+            .inputs
+            .iter()
+            .map(|input| input.previous_output)
+            .collect();
+        let conflicts: Vec<_> = self
+            .mempool
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .transaction
+                    .inputs
+                    .iter()
+                    .any(|input| transaction_inputs.contains(&input.previous_output))
+            })
+            .map(|(conflict_id, _)| *conflict_id)
+            .collect();
+
+        let mut replaced_fees = 0u128;
+        for conflict_id in &conflicts {
+            let conflict = self
+                .mempool
+                .get(conflict_id)
+                .ok_or(NodeError::MempoolConflict)?;
+            if compare_fee_rate(fee, serialized_size, conflict.fee, conflict.serialized_size)
+                != Ordering::Greater
+            {
+                return Err(NodeError::ReplacementFeeTooLow);
+            }
+            replaced_fees = replaced_fees
+                .checked_add(conflict.fee)
+                .ok_or(ChainError::AmountOverflow)?;
+        }
+        if !conflicts.is_empty() && fee <= replaced_fees {
+            return Err(NodeError::ReplacementFeeTooLow);
+        }
+        if self.mempool.len() - conflicts.len() >= MAX_MEMPOOL_TRANSACTIONS {
+            return Err(NodeError::MempoolFull);
+        }
+
+        for conflict_id in conflicts {
+            if let Some(conflict) = self.mempool.remove(&conflict_id) {
+                for input in &conflict.transaction.inputs {
+                    self.mempool_spent.remove(&input.previous_output);
+                }
+            }
+        }
+        for input in &transaction.inputs {
+            self.mempool_spent.insert(input.previous_output);
+        }
+        self.mempool.insert(
+            txid,
+            MempoolEntry {
+                transaction,
+                fee,
+                serialized_size,
+            },
+        );
+        Ok(txid)
+    }
+
+    /// Looks up a block by ID, including valid side branches.
+    pub fn get_block(&self, block_id: &Hash) -> Option<&Block> {
+        self.chain.get_block(block_id)
+    }
+
+    /// Looks up a confirmed or mempool transaction by ID.
+    pub fn get_transaction(&self, txid: &Hash) -> Option<StoredTransaction> {
+        self.mempool
+            .get(txid)
+            .map(|entry| StoredTransaction::Ordinary(entry.transaction.clone()))
+            .or_else(|| self.chain.get_transaction(txid).cloned())
+    }
+
+    /// Synchronizes from a peer when that peer has more cumulative work.
+    ///
+    /// Blocks are requested in bounded batches from genesis. Known blocks are
+    /// skipped, allowing the chain validator to accept divergent side branches
+    /// and perform a reorganization when their cumulative work wins.
+    pub fn sync_from(&mut self, address: SocketAddr) -> Result<usize, NodeError> {
+        let client = P2pClient::new(address);
+        let response = client.get_tip()?;
+        let (remote_height, cumulative_work) = match response {
+            Message::Tip {
+                network_id,
+                height: Some(height),
+                block_id: Some(_),
+                cumulative_work,
+            } if network_id == *NETWORK_ID => (height, cumulative_work),
+            Message::Tip {
+                network_id,
+                height: None,
+                block_id: None,
+                ..
+            } if network_id == *NETWORK_ID => return Ok(0),
+            Message::Tip { network_id, .. } if network_id != *NETWORK_ID => {
+                return Err(NodeError::NetworkMismatch {
+                    expected: *NETWORK_ID,
+                    actual: network_id,
+                });
+            }
+            Message::Tip { .. } => {
+                return Err(NodeError::UnexpectedPeerResponse(
+                    "peer returned malformed chain-tip data".into(),
+                ));
+            }
+            _ => {
+                return Err(NodeError::UnexpectedPeerResponse(
+                    "peer returned malformed chain-tip data".into(),
+                ));
+            }
+        };
+        let remote_work = BigUint::parse_bytes(cumulative_work.as_bytes(), 16)
+            .ok_or_else(|| NodeError::UnexpectedPeerResponse("invalid chainwork".into()))?;
+        let local_work = self.chain.cumulative_work();
+        if remote_work <= local_work {
+            return Ok(0);
+        }
+
+        let mut start_height = 0u64;
+        let mut accepted_count = 0usize;
+        while start_height <= remote_height {
+            let response = client.request(&Message::GetBlocks {
+                start_height,
+                count: MAX_BLOCKS_PER_RESPONSE as u8,
+            })?;
+            let Message::Blocks {
+                start_height: response_height,
+                blocks,
+            } = response
+            else {
+                return Err(NodeError::UnexpectedPeerResponse(
+                    "peer returned a non-blocks response".into(),
+                ));
+            };
+            if response_height != start_height || blocks.is_empty() {
+                return Err(NodeError::UnexpectedPeerResponse(
+                    "peer returned an incomplete block range".into(),
+                ));
+            }
+            if blocks.len() > MAX_BLOCKS_PER_RESPONSE {
+                return Err(NodeError::UnexpectedPeerResponse(
+                    "peer exceeded the block range limit".into(),
+                ));
+            }
+            let batch_len = blocks.len();
+            for block in blocks {
+                let id = block.block_id(&self.randomx)?;
+                if self.chain.get_block(&id).is_none() {
+                    self.submit_block(block)?;
+                    accepted_count += 1;
+                }
+            }
+            start_height = start_height
+                .checked_add(u64::try_from(batch_len).map_err(|_| {
+                    NodeError::UnexpectedPeerResponse("block count overflow".into())
+                })?)
+                .ok_or(NodeError::UnexpectedPeerResponse(
+                    "block height overflow".into(),
+                ))?;
+            if start_height <= remote_height && batch_len < MAX_BLOCKS_PER_RESPONSE {
+                return Err(NodeError::UnexpectedPeerResponse(
+                    "peer returned an incomplete block range".into(),
+                ));
+            }
+        }
+        Ok(accepted_count)
+    }
+
+    /// Runs a sequential TCP listener. Each connection carries one request and
+    /// one response; malformed/disconnected peers are logged and do not stop the
+    /// listener.
+    pub fn serve(&mut self, address: SocketAddr) -> Result<(), NodeError> {
+        let listener = TcpListener::bind(address)?;
+        for incoming in listener.incoming() {
+            match incoming {
+                Ok(mut stream) => {
+                    if let Err(error) = self.handle_stream(&mut stream) {
+                        eprintln!("peer connection failed: {error}");
+                    }
+                }
+                Err(error) => return Err(NodeError::Io(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles one protocol message directly, useful for embedding a node.
+    pub fn handle_message(&mut self, request: Message) -> Result<Message, NodeError> {
+        match request {
+            Message::GetTip => Ok(self.tip_message()),
+            Message::GetPeers => Ok(Message::Peers {
+                network_id: *NETWORK_ID,
+                peers: self
+                    .peers
+                    .iter()
+                    .copied()
+                    .filter(|peer| is_public_peer(*peer))
+                    .take(MAX_PEERS_PER_RESPONSE)
+                    .collect(),
+            }),
+            Message::GetBlock { block_id } => Ok(Message::BlockData {
+                block: self.chain.get_block(&block_id).cloned(),
+            }),
+            Message::GetTransaction { txid } => Ok(Message::TransactionData {
+                transaction: self.get_transaction(&txid),
+            }),
+            Message::GetBlocks {
+                start_height,
+                count,
+            } => {
+                if count == 0 || count as usize > MAX_BLOCKS_PER_RESPONSE {
+                    return Ok(Message::Rejected {
+                        reason: format!(
+                            "block range count must be between 1 and {MAX_BLOCKS_PER_RESPONSE}"
+                        ),
+                    });
+                }
+                let start = usize::try_from(start_height).map_err(|_| {
+                    NodeError::UnexpectedPeerResponse("height does not fit memory index".into())
+                })?;
+                let blocks = self
+                    .chain
+                    .blocks()
+                    .get(start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take(count as usize)
+                    .cloned()
+                    .collect();
+                Ok(Message::Blocks {
+                    start_height,
+                    blocks,
+                })
+            }
+            Message::SubmitBlock { block } => {
+                let (acceptance, new_block) = match self.accept_block(block.clone()) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        return Ok(Message::Rejected {
+                            reason: error.to_string(),
+                        });
+                    }
+                };
+                let relay_failures = if new_block {
+                    self.relay(&Message::SubmitBlock { block })
+                } else {
+                    Vec::new()
+                };
+                Ok(accepted_block_message(acceptance, relay_failures))
+            }
+            Message::SubmitTransaction { transaction } => {
+                let txid = match self.submit_transaction(transaction.clone()) {
+                    Ok(txid) => txid,
+                    Err(error) => {
+                        return Ok(Message::Rejected {
+                            reason: error.to_string(),
+                        });
+                    }
+                };
+                let relay_failures = self.relay(&Message::SubmitTransaction { transaction });
+                Ok(Message::Accepted {
+                    object: "transaction".into(),
+                    id: txid,
+                    height: None,
+                    is_best_chain: None,
+                    cumulative_work: None,
+                    relay_failures,
+                })
+            }
+            _ => Ok(Message::Rejected {
+                reason: "message type is not valid as a request".into(),
+            }),
+        }
+    }
+
+    fn handle_stream(&mut self, stream: &mut TcpStream) -> Result<(), NodeError> {
+        stream.set_read_timeout(Some(PEER_TIMEOUT))?;
+        stream.set_write_timeout(Some(PEER_TIMEOUT))?;
+        let request = read_message(stream)?;
+        let response = self.handle_message(request)?;
+        write_message(stream, &response)?;
+        Ok(())
+    }
+
+    fn accept_block(&mut self, block: Block) -> Result<(BlockAcceptance, bool), NodeError> {
+        let block_id = block.block_id(&self.randomx)?;
+        if let Some(known) = self.chain.block_acceptance(&block_id) {
+            if self.chain.get_block(&block_id) == Some(&block) {
+                return Ok((known, false));
+            }
+            return Err(NodeError::BlockBodyMismatch);
+        }
+        let mut candidate = self.chain.clone();
+        let acceptance = candidate.append(block.clone(), &self.randomx)?;
+        self.store.save(&block_id, &block)?;
+        self.chain = candidate;
+        if acceptance.is_best_chain {
+            self.revalidate_mempool();
+        }
+        Ok((acceptance, true))
+    }
+
+    fn revalidate_mempool(&mut self) {
+        let old_mempool = std::mem::take(&mut self.mempool);
+        self.mempool_spent.clear();
+        let mut old_entries: Vec<_> = old_mempool.into_iter().collect();
+        old_entries.sort_by(|(left_id, left), (right_id, right)| {
+            compare_fee_rate(
+                right.fee,
+                right.serialized_size,
+                left.fee,
+                left.serialized_size,
+            )
+            .then_with(|| left_id.cmp(right_id))
+        });
+        for (txid, mut entry) in old_entries {
+            let Ok((validated_id, fee, serialized_size)) =
+                self.chain.validate_transaction_with_fee(&entry.transaction)
+            else {
+                continue;
+            };
+            if self.chain.is_transaction_on_best_chain(&txid)
+                || validated_id != txid
+                || entry
+                    .transaction
+                    .inputs
+                    .iter()
+                    .any(|input| self.mempool_spent.contains(&input.previous_output))
+            {
+                continue;
+            }
+            if self.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS {
+                break;
+            }
+            for input in &entry.transaction.inputs {
+                self.mempool_spent.insert(input.previous_output);
+            }
+            entry.fee = fee;
+            entry.serialized_size = serialized_size;
+            self.mempool.insert(txid, entry);
+        }
+    }
+
+    fn tip_message(&self) -> Message {
+        let height = self.chain.next_height().checked_sub(1);
+        Message::Tip {
+            network_id: *NETWORK_ID,
+            height,
+            block_id: self.chain.tip(),
+            cumulative_work: self.chain.cumulative_work().to_str_radix(16),
+        }
+    }
+
+    fn relay(&self, message: &Message) -> Vec<String> {
+        let mut failures = Vec::new();
+        for peer in &self.peers {
+            match P2pClient::new(*peer).request(message) {
+                Ok(Message::Accepted { .. }) => {}
+                Ok(Message::Rejected { reason }) => {
+                    failures.push(format!("{peer}: {reason}"));
+                }
+                Ok(other) => failures.push(format!("{peer}: unexpected response {other:?}")),
+                Err(error) => failures.push(format!("{peer}: {error}")),
+            }
+        }
+        failures
+    }
+}
+
+fn compare_fee_rate(
+    left_fee: u128,
+    left_size: usize,
+    right_fee: u128,
+    right_size: usize,
+) -> Ordering {
+    let left_size = left_size as u128;
+    let right_size = right_size as u128;
+    let whole_units = (left_fee / left_size).cmp(&(right_fee / right_size));
+    if whole_units != Ordering::Equal {
+        return whole_units;
+    }
+    ((left_fee % left_size) * right_size).cmp(&((right_fee % right_size) * left_size))
+}
+
+fn is_public_peer(peer: SocketAddr) -> bool {
+    match peer.ip() {
+        IpAddr::V4(address) => {
+            !address.is_private()
+                && !address.is_loopback()
+                && !address.is_link_local()
+                && !address.is_broadcast()
+                && !address.is_unspecified()
+                && !address.is_multicast()
+        }
+        IpAddr::V6(address) => {
+            !address.is_loopback()
+                && !address.is_unspecified()
+                && !address.is_multicast()
+                && !address.is_unique_local()
+                && !address.is_unicast_link_local()
+        }
+    }
+}
+
+fn accepted_block_message(accepted: BlockAcceptance, relay_failures: Vec<String>) -> Message {
+    Message::Accepted {
+        object: "block".into(),
+        id: accepted.block_id,
+        height: Some(accepted.height),
+        is_best_chain: Some(accepted.is_best_chain),
+        cumulative_work: Some(accepted.cumulative_work.to_str_radix(16)),
+        relay_failures,
+    }
+}
+
+/// Persistent node and peer-operation errors.
+#[derive(Debug, Error)]
+pub enum NodeError {
+    /// RandomX hashing or block identifier calculation failed.
+    #[error(transparent)]
+    Block(#[from] BlockError),
+    /// Consensus validation failed.
+    #[error(transparent)]
+    Chain(#[from] ChainError),
+    /// Block archive access failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Peer protocol communication failed.
+    #[error(transparent)]
+    P2p(#[from] P2pError),
+    /// TCP listener or stream operation failed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// A valid transaction already exists in the mempool or canonical chain.
+    #[error("transaction is already known")]
+    AlreadyKnownTransaction,
+    /// A mempool transaction already spends one of this transaction's inputs.
+    #[error("transaction conflicts with a pending mempool transaction")]
+    MempoolConflict,
+    /// A peer response was malformed or inconsistent.
+    #[error("unexpected peer response: {0}")]
+    UnexpectedPeerResponse(String),
+    /// A known header ID was paired with block contents that do not match.
+    #[error("known block identifier was submitted with different block contents")]
+    BlockBodyMismatch,
+    /// A peer belongs to a different consensus network.
+    #[error("peer network ID {actual:02x?} does not match local network ID {expected:02x?}")]
+    NetworkMismatch { expected: Hash, actual: Hash },
+    /// The node already tracks the maximum configured/discovered peer set.
+    #[error("maximum known peer count reached")]
+    PeerLimitReached,
+    /// The in-memory transaction pool reached its configured capacity.
+    #[error("mempool is full")]
+    MempoolFull,
+    /// A replacement must pay a higher fee rate and total fee.
+    #[error("replacement transaction fee rate and total fee must both increase")]
+    ReplacementFeeTooLow,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        block::{BLOCK_SUBSIDY, CoinbaseTransaction},
+        crypto::{KeyPair, SignatureSuite},
+        p2p::Message,
+        transaction::{OutPoint, Transaction, TxOutput},
+    };
+    use std::{
+        net::TcpListener,
+        thread,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn node_serves_peer_queries_and_reloads_persisted_history() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "pq-pow-blockchain-node-{}-{nonce}",
+            std::process::id()
+        ));
+        let params = ConsensusParams {
+            target: [0xff; 32],
+            ..ConsensusParams::default()
+        };
+        let mut node = Node::open(&directory, params, RANDOMX_KEY).unwrap();
+        let miner = KeyPair::generate(SignatureSuite::MlDsa44).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut block = Block::new(
+            [0; 32],
+            0,
+            now,
+            [0xff; 32],
+            0,
+            CoinbaseTransaction {
+                height: 0,
+                outputs: vec![TxOutput {
+                    address: miner.address(),
+                    amount: BLOCK_SUBSIDY,
+                }],
+            },
+            vec![],
+        )
+        .unwrap();
+        block.mine(&node.randomx, 1).unwrap();
+        let accepted = node.submit_block(block.clone()).unwrap();
+        let block_id = accepted.block_id;
+        let coinbase_id = block.coinbase.txid().unwrap();
+        let receiver = KeyPair::generate(SignatureSuite::MlDsa65).unwrap();
+        let transaction = Transaction::sign(
+            &[OutPoint {
+                transaction_id: coinbase_id,
+                output_index: 0,
+            }],
+            vec![TxOutput {
+                address: receiver.address(),
+                amount: BLOCK_SUBSIDY,
+            }],
+            &[&miner],
+        )
+        .unwrap();
+        let txid = transaction.txid().unwrap();
+
+        assert!(matches!(
+            node.handle_message(Message::GetBlocks {
+                start_height: 0,
+                count: 1
+            })
+            .unwrap(),
+            Message::Blocks { blocks, .. } if blocks == vec![block.clone()]
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let request_thread = thread::spawn(move || {
+            let client = P2pClient::new(address);
+            (
+                client.get_tip().unwrap(),
+                client.request(&Message::GetPeers).unwrap(),
+                client.get_block(block_id).unwrap(),
+                client.send_transaction(transaction).unwrap(),
+                client.get_transaction(txid).unwrap(),
+            )
+        });
+        for _ in 0..5 {
+            let (mut stream, _) = listener.accept().unwrap();
+            node.handle_stream(&mut stream).unwrap();
+        }
+        let (tip, peers, block_response, accepted_transaction, transaction_response) =
+            request_thread.join().unwrap();
+        assert!(matches!(
+            tip,
+            Message::Tip {
+                height: Some(0),
+                block_id: Some(id),
+                ..
+            } if id == accepted.block_id
+        ));
+        assert!(matches!(
+            peers,
+            Message::Peers { network_id, peers }
+                if network_id == *NETWORK_ID && peers.is_empty()
+        ));
+        assert!(matches!(
+            block_response,
+            Message::BlockData { block: Some(found) } if found == block
+        ));
+        assert!(matches!(
+            accepted_transaction,
+            Message::Accepted { object, id, .. } if object == "transaction" && id == txid
+        ));
+        assert!(matches!(
+            transaction_response,
+            Message::TransactionData {
+                transaction: Some(StoredTransaction::Ordinary(_))
+            }
+        ));
+        assert_eq!(node.mempool_len(), 1);
+
+        drop(node);
+        let reloaded = Node::open(&directory, params, RANDOMX_KEY).unwrap();
+        assert_eq!(reloaded.chain().tip(), Some(accepted.block_id));
+        assert_eq!(reloaded.get_block(&accepted.block_id), Some(&block));
+        assert!(matches!(
+            reloaded.chain().get_transaction(&coinbase_id),
+            Some(StoredTransaction::Coinbase(_))
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mempool_rejects_new_transactions_at_its_capacity() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "pq-pow-blockchain-mempool-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut node = Node::open_default(&directory, ConsensusParams::default()).unwrap();
+        for index in 0..MAX_MEMPOOL_TRANSACTIONS {
+            let id = [u8::try_from(index).unwrap(); 32];
+            node.mempool.insert(
+                id,
+                MempoolEntry {
+                    transaction: Transaction {
+                        inputs: vec![],
+                        outputs: vec![],
+                    },
+                    fee: 0,
+                    serialized_size: 1,
+                },
+            );
+        }
+        assert!(matches!(
+            node.submit_transaction(Transaction {
+                inputs: vec![],
+                outputs: vec![],
+            }),
+            Err(NodeError::MempoolFull)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mempool_selects_by_fee_rate_and_replaces_conflicts_atomically() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "pq-pow-blockchain-rbf-{}-{nonce}",
+            std::process::id()
+        ));
+        let params = ConsensusParams {
+            target: [0xff; 32],
+            ..ConsensusParams::default()
+        };
+        let mut node = Node::open(&directory, params, RANDOMX_KEY).unwrap();
+        let small_key = KeyPair::generate(SignatureSuite::MlDsa44).unwrap();
+        let large_key = KeyPair::generate(SignatureSuite::MlDsa87).unwrap();
+        let output_value = BLOCK_SUBSIDY / 2;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut genesis = Block::new(
+            [0; 32],
+            0,
+            now,
+            [0xff; 32],
+            0,
+            CoinbaseTransaction {
+                height: 0,
+                outputs: vec![
+                    TxOutput {
+                        address: small_key.address(),
+                        amount: output_value,
+                    },
+                    TxOutput {
+                        address: large_key.address(),
+                        amount: output_value,
+                    },
+                ],
+            },
+            vec![],
+        )
+        .unwrap();
+        genesis.mine(&node.randomx, 1).unwrap();
+        let coinbase_id = genesis.coinbase.txid().unwrap();
+        node.submit_block(genesis).unwrap();
+
+        let make_transaction = |output_index, signer: &KeyPair, fee| {
+            Transaction::sign(
+                &[OutPoint {
+                    transaction_id: coinbase_id,
+                    output_index,
+                }],
+                vec![TxOutput {
+                    address: signer.address(),
+                    amount: output_value - fee,
+                }],
+                &[signer],
+            )
+            .unwrap()
+        };
+        let small_transaction = make_transaction(0, &small_key, 1_000);
+        let large_transaction = make_transaction(1, &large_key, 1_000);
+        assert!(
+            small_transaction.encoded_size().unwrap() < large_transaction.encoded_size().unwrap()
+        );
+        let small_id = node.submit_transaction(small_transaction.clone()).unwrap();
+        let large_id = node.submit_transaction(large_transaction.clone()).unwrap();
+        let initial_selection = node
+            .select_mempool_transactions(crate::block::MAX_BLOCK_SIZE)
+            .unwrap();
+        assert_eq!(initial_selection.transactions[0].txid().unwrap(), small_id);
+
+        let replacement = make_transaction(1, &large_key, 3_000);
+        let replacement_id = node.submit_transaction(replacement).unwrap();
+        assert!(node.get_transaction(&large_id).is_none());
+        assert!(node.get_transaction(&replacement_id).is_some());
+
+        let underpriced = make_transaction(1, &large_key, 2_500);
+        assert!(matches!(
+            node.submit_transaction(underpriced),
+            Err(NodeError::ReplacementFeeTooLow)
+        ));
+        assert!(node.get_transaction(&replacement_id).is_some());
+
+        let selection = node
+            .select_mempool_transactions(crate::block::MAX_BLOCK_SIZE)
+            .unwrap();
+        assert_eq!(selection.transactions[0].txid().unwrap(), replacement_id);
+        assert_eq!(selection.total_fees, 4_000);
+        assert!(selection.encoded_size >= selection.transactions.len() * 4);
+        assert!(node.get_transaction(&small_id).is_some());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
