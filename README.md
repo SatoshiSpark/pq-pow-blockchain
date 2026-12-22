@@ -397,7 +397,7 @@ the address and mempool queries below.
 | `GetMempool` | Gets compact summaries of unconfirmed transactions in fee-rate order. | Current in-memory mempool; fetch full transaction details separately by ID. |
 | `GetBlocks { start_height, count }` | Gets canonical best-work blocks starting at a height. | `count` must be 1; this protocol version returns at most one block per request. |
 | `GetBlock { block_id }` | Looks up a block by its RandomX ID. | May return any validated known block, including a side-branch block. |
-| `GetTransaction { txid }` | Looks up a transaction or coinbase by ID. | Searches the mempool and validated block index; returns the canonical confirmation count when confirmed. |
+| `GetTransaction { txid }` | Looks up a transaction or coinbase by ID. | Searches the mempool and validated block index; returns confirmations and the validated fee for ordinary transactions. |
 | `GetTemplate { known_template_id }` | Gets the current mining template. | May omit the template payload if the supplied template ID is unchanged. |
 | `SubmitTransaction { transaction }` | Validates and offers a transaction to the mempool. | Returns `Accepted` or `Rejected`; accepted transactions are relayed best-effort. |
 | `SubmitBlock { block }` | Fully validates and stores a block. | A valid side-branch block can be accepted without becoming the selected tip. |
@@ -606,7 +606,7 @@ generic peer may also respond with `Rejected { reason }` to an invalid request.
 | `GetMempool` | `MempoolData { transactions }` |
 | `GetBlocks { start_height, count }` | `Blocks { start_height, blocks }` |
 | `GetBlock { block_id }` | `BlockData { block }` |
-| `GetTransaction { txid }` | `TransactionData { transaction, confirmations }` |
+| `GetTransaction { txid }` | `TransactionData { transaction, confirmations, fee }` |
 | `GetTemplate { known_template_id }` | `TemplateData { template }` |
 | `SubmitTransaction { transaction }` | `Accepted` or `Rejected` |
 | `SubmitBlock { block }` | `Accepted` or `Rejected` |
@@ -615,7 +615,9 @@ generic peer may also respond with `Rejected { reason }` to an invalid request.
 return an optional value when the requested ID is unknown. A stored transaction
 is tagged as `ordinary` or `coinbase`. Transaction confirmation counts include
 the containing block; transactions outside the current best-work chain report
-no count. `Accepted` includes an object type, ID,
+no count. `fee` is the input-minus-output amount for ordinary transactions and
+is `None` for coinbase or unknown transactions; older peers may omit it.
+`Accepted` includes an object type, ID,
 optional block height and chainwork, optional best-tip status, and best-effort
 relay failures. Address query page limits are validated and capped at 100;
 their counts and activity include only the selected canonical chain.

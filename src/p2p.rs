@@ -145,6 +145,9 @@ pub enum Message {
         /// Confirmations on the current best-work chain, including its own block.
         /// `None` means the transaction is not confirmed on that chain.
         confirmations: Option<u64>,
+        /// Validated input-minus-output fee for ordinary transactions.
+        #[serde(default)]
+        fee: Option<u128>,
     },
     /// Request canonical best-work blocks starting at a height.
     GetBlocks {

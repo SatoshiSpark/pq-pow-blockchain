@@ -434,11 +434,12 @@ impl Explorer {
     }
 
     fn render_transaction(&self, txid: [u8; 32]) -> Result<String, ExplorerError> {
-        let (stored, confirmations) = match self.client.get_transaction(txid)? {
+        let (stored, confirmations, fee) = match self.client.get_transaction(txid)? {
             P2pMessage::TransactionData {
                 transaction: Some(transaction),
                 confirmations,
-            } => (transaction, confirmations),
+                fee,
+            } => (transaction, confirmations, fee),
             P2pMessage::TransactionData {
                 transaction: None, ..
             } => {
@@ -459,12 +460,30 @@ impl Explorer {
                         "node returned a transaction whose ID does not match the request".into(),
                     ));
                 }
+                let encoded_size = transaction.encoded_size()?;
+                let serialized_size = u64::try_from(encoded_size).map_err(|_| {
+                    ExplorerError::Invalid("transaction size does not fit in a u64".into())
+                })?;
+                let fee_details = fee.map_or_else(
+                    || {
+                        "<p>Fee: unavailable (peer did not provide fee data)</p><p>Fee rate: unavailable</p>".into()
+                    },
+                    |fee| {
+                        format!(
+                            "<p>Fee: {} coins ({} atomic units)</p><p>Fee rate: {}</p>",
+                            format_coin_amount(fee),
+                            fee,
+                            format_fee_rate(fee, serialized_size)
+                        )
+                    },
+                );
                 writeln!(
                     content,
-                    "<section class=\"card\"><h2>Transaction</h2><p>ID: <code>{}</code></p><p>Confirmations: {}</p><p>Encoded size: {} bytes</p><h3>Inputs ({})</h3>",
+                    "<section class=\"card\"><h2>Transaction</h2><p>ID: <code>{}</code></p><p>Confirmations: {}</p><p>Encoded size: {} bytes</p>{}<h3>Inputs ({})</h3>",
                     encode_hex(&txid),
                     confirmation_status(confirmations),
-                    transaction.encoded_size()?,
+                    encoded_size,
+                    fee_details,
                     transaction.inputs.len()
                 )
                 .unwrap();
@@ -496,7 +515,7 @@ impl Explorer {
                 }
                 writeln!(
                     content,
-                    "<section class=\"card\"><h2>Coinbase</h2><p>ID: <code>{}</code></p><p>Height: {}</p><p>Confirmations: {}</p>",
+                    "<section class=\"card\"><h2>Coinbase</h2><p>ID: <code>{}</code></p><p>Height: {}</p><p>Confirmations: {}</p><p>Fee: not applicable (coinbase reward)</p><p>Fee rate: not applicable</p>",
                     encode_hex(&txid),
                     coinbase.height,
                     confirmation_status(confirmations)
@@ -609,12 +628,11 @@ impl Explorer {
             for entry in transactions {
                 writeln!(
                     content,
-                    "<tr><td><a href=\"/tx?hash={}\"><code>{}</code></a></td><td>0</td><td>{}</td><td>{}/{}</td><td>{}</td></tr>",
+                    "<tr><td><a href=\"/tx?hash={}\"><code>{}</code></a></td><td>0</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                     encode_hex(&entry.txid),
                     encode_hex(&entry.txid),
                     format_coin_amount(entry.fee),
-                    entry.fee,
-                    entry.serialized_size,
+                    format_fee_rate(entry.fee, entry.serialized_size),
                     entry.serialized_size
                 )
                 .unwrap();
@@ -936,6 +954,21 @@ fn confirmation_status(confirmations: Option<u64>) -> String {
         Some(count) => format!("{count} (includes its block)"),
         None => "0 (not confirmed on the current best-work chain)".into(),
     }
+}
+
+fn format_fee_rate(fee: u128, serialized_size: u64) -> String {
+    if serialized_size == 0 {
+        return "unavailable".into();
+    }
+
+    let size = u128::from(serialized_size);
+    let whole = fee / size;
+    let remainder = fee % size;
+    if remainder == 0 {
+        return format!("{whole} atomic units/byte ({fee}/{serialized_size} exact)");
+    }
+    let fractional = remainder * 1_000_000_000 / size;
+    format!("~{whole}.{fractional:09} atomic units/byte ({fee}/{serialized_size} exact)")
 }
 
 fn confirmed_transaction_row(
@@ -1619,6 +1652,40 @@ mod tests {
         assert!(rendered.contains("pq-pow-explorer-theme"));
         assert!(rendered.contains(":root[data-theme=\"dark\"]"));
         assert!(rendered.contains("<main>"));
+    }
+
+    #[test]
+    fn transaction_detail_displays_fee_and_fee_rate() {
+        let transaction = Transaction {
+            inputs: vec![],
+            outputs: vec![],
+        };
+        let txid = transaction.txid().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(matches!(
+                pq_pow_blockchain::p2p::read_message(&mut stream).unwrap(),
+                P2pMessage::GetTransaction { txid: requested } if requested == txid
+            ));
+            pq_pow_blockchain::p2p::write_message(
+                &mut stream,
+                &P2pMessage::TransactionData {
+                    transaction: Some(StoredTransaction::Ordinary(transaction)),
+                    confirmations: Some(2),
+                    fee: Some(3),
+                },
+            )
+            .unwrap();
+        });
+
+        let explorer = Explorer::new(address).unwrap();
+        let (status, rendered) = explorer.render_url(&format!("/tx?hash={}", encode_hex(&txid)));
+        assert_eq!(status, 200);
+        assert!(rendered.contains("Fee: 0.000000000000000003 coins (3 atomic units)"));
+        assert!(rendered.contains("~0.250000000 atomic units/byte (3/12 exact)"));
+        peer.join().unwrap();
     }
 
     #[test]

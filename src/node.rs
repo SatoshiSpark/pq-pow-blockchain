@@ -726,6 +726,11 @@ impl Node {
             Message::GetTransaction { txid } => Ok(Message::TransactionData {
                 transaction: self.get_transaction(&txid),
                 confirmations: self.chain.transaction_confirmations(&txid),
+                fee: self
+                    .mempool
+                    .get(&txid)
+                    .map(|entry| entry.fee)
+                    .or_else(|| self.chain.transaction_fee(&txid)),
             }),
             Message::GetBlocks {
                 start_height,
@@ -1201,6 +1206,7 @@ mod tests {
             Message::TransactionData {
                 transaction: Some(StoredTransaction::Ordinary(_)),
                 confirmations: None,
+                fee: Some(0),
             }
         ));
         assert!(matches!(
@@ -1209,6 +1215,7 @@ mod tests {
             Message::TransactionData {
                 transaction: Some(StoredTransaction::Coinbase(_)),
                 confirmations: Some(1),
+                fee: None,
             }
         ));
         let Message::TemplateData {
@@ -1280,6 +1287,7 @@ mod tests {
             Message::TransactionData {
                 transaction: Some(StoredTransaction::Ordinary(_)),
                 confirmations: Some(1),
+                fee: Some(0),
             }
         ));
 
@@ -1385,6 +1393,15 @@ mod tests {
             node.stored_utxo(&main_tx_outpoint).unwrap(),
             Some(main_block.transactions[0].outputs[0])
         );
+        assert!(matches!(
+            node.handle_message(Message::GetTransaction { txid: main_txid })
+                .unwrap(),
+            Message::TransactionData {
+                fee: Some(1),
+                confirmations: Some(1),
+                ..
+            }
+        ));
 
         let side_transaction = Transaction::sign(
             &[genesis_outpoint],
@@ -1452,6 +1469,15 @@ mod tests {
             node.stored_utxo(&side_tx_outpoint).unwrap(),
             Some(side_block.transactions[0].outputs[0])
         );
+        assert!(matches!(
+            node.handle_message(Message::GetTransaction { txid: side_txid })
+                .unwrap(),
+            Message::TransactionData {
+                fee: Some(2),
+                confirmations: Some(2),
+                ..
+            }
+        ));
         assert!(node.stored_utxo(&side_child_coinbase).unwrap().is_some());
 
         drop(node);

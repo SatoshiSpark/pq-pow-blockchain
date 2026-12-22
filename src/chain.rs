@@ -117,6 +117,7 @@ pub struct Blockchain {
     tip: Option<Hash>,
     nodes: HashMap<Hash, BlockNode>,
     transaction_index: HashMap<Hash, StoredTransaction>,
+    transaction_fees: HashMap<Hash, u128>,
 }
 
 impl Default for Blockchain {
@@ -138,6 +139,7 @@ impl Blockchain {
             tip: None,
             nodes: HashMap::new(),
             transaction_index: HashMap::new(),
+            transaction_fees: HashMap::new(),
         }
     }
 
@@ -191,6 +193,11 @@ impl Blockchain {
     /// Looks up transaction or coinbase data by transaction identifier.
     pub fn get_transaction(&self, txid: &Hash) -> Option<&StoredTransaction> {
         self.transaction_index.get(txid)
+    }
+
+    /// Returns the validated fee for a known ordinary transaction.
+    pub fn transaction_fee(&self, txid: &Hash) -> Option<u128> {
+        self.transaction_fees.get(txid).copied()
     }
 
     /// Whether a transaction is confirmed on the current best-work chain.
@@ -370,6 +377,7 @@ impl Blockchain {
         let mut next_utxos = parent.map(|node| node.utxos.clone()).unwrap_or_default();
         let mut utxo_changes = UtxoChanges::default();
         let mut seen_txids = HashSet::with_capacity(block.transactions.len() + 1);
+        let mut transaction_fees = Vec::with_capacity(block.transactions.len());
         let mut total_fees = 0u128;
         let coinbase_id = block.coinbase.txid()?;
         seen_txids.insert(coinbase_id);
@@ -385,6 +393,7 @@ impl Blockchain {
                 self.params.max_transaction_size,
                 &mut utxo_changes,
             )?;
+            transaction_fees.push((txid, fee));
             total_fees = total_fees
                 .checked_add(fee)
                 .ok_or(ChainError::AmountOverflow)?;
@@ -428,11 +437,10 @@ impl Blockchain {
             return Ok(Err(error));
         }
 
-        for transaction in &block.transactions {
-            self.transaction_index.insert(
-                transaction.txid()?,
-                StoredTransaction::Ordinary(transaction.clone()),
-            );
+        for (transaction, (txid, fee)) in block.transactions.iter().zip(transaction_fees) {
+            self.transaction_index
+                .insert(txid, StoredTransaction::Ordinary(transaction.clone()));
+            self.transaction_fees.insert(txid, fee);
         }
         self.transaction_index.insert(
             coinbase_id,
