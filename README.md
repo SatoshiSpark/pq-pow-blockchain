@@ -336,6 +336,88 @@ fee policy. Passphrases are never accepted as command-line arguments; unlocked
 keys do reside in process memory while the command runs. Run
 `cargo run --bin wallet -- --help` for the synopsis.
 
+#### Android wallet app
+
+The Android app is the Rust/Slint package in `wallet-app`. The steps below
+build a debug APK for 64-bit ARM devices on Linux x86-64. They assume Rust,
+the Android NDK, `curl`, and `bsdtar` are installed. Set the NDK path to the
+location used by your system; for the Arch Linux AUR package used here:
+
+```sh
+export ANDROID_HOME="$HOME/.local/share/android-sdk"
+export ANDROID_NDK_HOME=/opt/android-ndk
+```
+
+Use a user-writable SDK directory if the system SDK under `/opt` is
+root-owned. Install the current Android Command-line Tools archive from
+[Google's Android Studio downloads](https://developer.android.com/studio#command-line-tools-only),
+extracting it so `cmdline-tools/latest/bin/sdkmanager` exists. For example,
+on Linux x86-64:
+
+```sh
+tmp_dir="$(mktemp -d)"
+curl -fL \
+  https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip \
+  -o "$tmp_dir/commandlinetools.zip"
+bsdtar -xf "$tmp_dir/commandlinetools.zip" -C "$tmp_dir"
+mkdir -p "$ANDROID_HOME/cmdline-tools"
+mv "$tmp_dir/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+rm "$tmp_dir/commandlinetools.zip"
+rmdir "$tmp_dir"
+```
+
+The legacy `tools/bin/sdkmanager` bundled with older SDK packages is not
+compatible with recent Java versions; use the current command-line tools
+instead. Accept the SDK licenses, then install the packages:
+
+```sh
+"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+  --sdk_root="$ANDROID_HOME" --licenses
+"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+  --sdk_root="$ANDROID_HOME" --install \
+  "platforms;android-30" "build-tools;36.1.0" "platform-tools"
+```
+
+Platform 30 is required by the current `cargo-apk` build configuration.
+Platform-Tools are only needed if you want to install or debug on a connected
+device. Add a Rust Android target and install the APK builder:
+
+```sh
+rustup target add aarch64-linux-android
+cargo install --locked --version 0.10.0 cargo-apk
+```
+
+With NDK r30, the Rust Android linker may not include the NDK compiler
+builtins archive required by RandomX's ARM64 JIT (`__clear_cache`). Pass that
+archive through `RUSTFLAGS` before building:
+
+```sh
+NDK_CLANG="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+CLANG_RESOURCE_DIR="$("$NDK_CLANG" --print-resource-dir)"
+export RUSTFLAGS="-C link-arg=$CLANG_RESOURCE_DIR/lib/linux/libclang_rt.builtins-aarch64-android.a"
+```
+
+Build from the app directory. `--lib` selects the Android `cdylib` target,
+avoiding the separate desktop binary target:
+
+```sh
+cd wallet-app
+cargo apk build --lib --target aarch64-linux-android
+```
+
+The signed debug APK is written to
+`wallet-app/target/debug/apk/pq-pow-wallet.apk` (relative to the repository
+root). To install it on a connected, authorized device:
+
+```sh
+"$ANDROID_HOME/platform-tools/adb" install -r \
+  target/debug/apk/pq-pow-wallet.apk
+```
+
+A release APK requires a release keystore configured under
+`[package.metadata.android.signing.release]` in `wallet-app/Cargo.toml`;
+without it, build the debug APK as above.
+
 ### 6. Browser explorer
 
 The read-only explorer serves node data locally. Start a node, then run:
