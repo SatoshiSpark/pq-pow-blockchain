@@ -14,6 +14,7 @@ pub mod node;
 pub mod p2p;
 pub mod storage;
 pub mod transaction;
+pub mod utxo;
 pub mod wallet;
 
 pub use block::{
@@ -35,4 +36,5 @@ pub use transaction::{
     AmountError, BASE_UNITS_PER_COIN, DECIMAL_PLACES, OutPoint, Transaction, TxInput, TxOutput,
     format_coin_amount, parse_coin_amount,
 };
+pub use utxo::{UtxoStore, UtxoStoreError};
 pub use wallet::{FeePolicy, Wallet, WalletError, WalletPayment};

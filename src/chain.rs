@@ -2,9 +2,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use im::HashMap as PersistentHashMap;
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -83,18 +85,31 @@ struct BlockNode {
     parent: Option<Hash>,
     height: u64,
     cumulative_work: BigUint,
-    utxos: HashMap<OutPoint, TxOutput>,
+    utxos: PersistentHashMap<OutPoint, TxOutput>,
+    utxo_changes: UtxoChanges,
+}
+
+#[derive(Clone, Debug, Default)]
+struct UtxoChanges {
+    spent: HashMap<OutPoint, TxOutput>,
+    created: HashMap<OutPoint, TxOutput>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UtxoOperation {
+    Remove(OutPoint, TxOutput),
+    Insert(OutPoint, TxOutput),
 }
 
 /// A validated block DAG, its greatest-work canonical chain, and the active UTXO set.
 ///
 /// Every fully validated branch is retained so peers can reorganize to a branch
-/// with greater cumulative work. Per-branch UTXO snapshots favor simple,
-/// atomic validation over memory efficiency.
+/// with greater cumulative work. Branch UTXO snapshots use a persistent map,
+/// sharing unchanged trie nodes between parent and child states.
 #[derive(Clone, Debug)]
 pub struct Blockchain {
     params: ConsensusParams,
-    utxos: HashMap<OutPoint, TxOutput>,
+    utxos: PersistentHashMap<OutPoint, TxOutput>,
     blocks: Vec<Block>,
     canonical_ids: Vec<Hash>,
     canonical_transactions: HashSet<Hash>,
@@ -115,7 +130,7 @@ impl Blockchain {
     pub fn new(params: ConsensusParams) -> Self {
         Self {
             params,
-            utxos: HashMap::new(),
+            utxos: PersistentHashMap::new(),
             blocks: Vec::new(),
             canonical_ids: Vec::new(),
             canonical_transactions: HashSet::new(),
@@ -152,6 +167,10 @@ impl Blockchain {
     /// Returns the number of unspent outputs on the current best chain.
     pub fn utxo_count(&self) -> usize {
         self.utxos.len()
+    }
+
+    pub(crate) fn utxos(&self) -> impl Iterator<Item = (&OutPoint, &TxOutput)> {
+        self.utxos.iter()
     }
 
     /// Returns the canonical best-work blocks in chain order.
@@ -233,15 +252,55 @@ impl Blockchain {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| ChainError::SystemClock)?
             .as_secs();
-        self.append_at(block, randomx, now)
+        match self.append_at_with_hook(
+            block,
+            randomx,
+            now,
+            |_, _, _, _| Ok::<(), Infallible>(()),
+        )? {
+            Ok(acceptance) => Ok(acceptance),
+            Err(never) => match never {},
+        }
     }
 
+    pub(crate) fn append_with_hook<E>(
+        &mut self,
+        block: Block,
+        randomx: &crate::block::RandomXEngine,
+        before_commit: impl FnOnce(&Hash, &Block, &[UtxoOperation], Option<Hash>) -> Result<(), E>,
+    ) -> Result<Result<BlockAcceptance, E>, ChainError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| ChainError::SystemClock)?
+            .as_secs();
+        self.append_at_with_hook(block, randomx, now, before_commit)
+    }
+
+    #[cfg(test)]
     fn append_at(
         &mut self,
         block: Block,
         randomx: &crate::block::RandomXEngine,
         now: u64,
     ) -> Result<BlockAcceptance, ChainError> {
+        match self.append_at_with_hook(
+            block,
+            randomx,
+            now,
+            |_, _, _, _| Ok::<(), Infallible>(()),
+        )? {
+            Ok(acceptance) => Ok(acceptance),
+            Err(never) => match never {},
+        }
+    }
+
+    fn append_at_with_hook<E>(
+        &mut self,
+        block: Block,
+        randomx: &crate::block::RandomXEngine,
+        now: u64,
+        before_commit: impl FnOnce(&Hash, &Block, &[UtxoOperation], Option<Hash>) -> Result<(), E>,
+    ) -> Result<Result<BlockAcceptance, E>, ChainError> {
         let parent_id = if block.header.previous_block == [0; 32] {
             None
         } else {
@@ -309,6 +368,7 @@ impl Blockchain {
         }
 
         let mut next_utxos = parent.map(|node| node.utxos.clone()).unwrap_or_default();
+        let mut utxo_changes = UtxoChanges::default();
         let mut seen_txids = HashSet::with_capacity(block.transactions.len() + 1);
         let mut total_fees = 0u128;
         let coinbase_id = block.coinbase.txid()?;
@@ -323,6 +383,7 @@ impl Blockchain {
                 txid,
                 &mut next_utxos,
                 self.params.max_transaction_size,
+                &mut utxo_changes,
             )?;
             total_fees = total_fees
                 .checked_add(fee)
@@ -339,12 +400,34 @@ impl Blockchain {
                 actual: coinbase_amount,
             });
         }
-        add_outputs(coinbase_id, &block.coinbase.outputs, &mut next_utxos)?;
+        add_outputs(
+            coinbase_id,
+            &block.coinbase.outputs,
+            &mut next_utxos,
+            &mut utxo_changes,
+        )?;
 
         let block_work = work_for_target(&block.header.target);
         let cumulative_work = parent
             .map(|node| &node.cumulative_work + &block_work)
             .unwrap_or(block_work);
+
+        let becomes_best = cumulative_work > self.cumulative_work();
+        let next_tip = if becomes_best {
+            Some(block_id)
+        } else {
+            self.tip
+        };
+        let utxo_operations = if becomes_best {
+            self.utxo_operations_for_tip(parent_id, &utxo_changes)?
+        } else {
+            Vec::new()
+        };
+
+        if let Err(error) = before_commit(&block_id, &block, &utxo_operations, next_tip) {
+            return Ok(Err(error));
+        }
+
         for transaction in &block.transactions {
             self.transaction_index.insert(
                 transaction.txid()?,
@@ -363,20 +446,19 @@ impl Blockchain {
                 height,
                 cumulative_work: cumulative_work.clone(),
                 utxos: next_utxos,
+                utxo_changes,
             },
         );
 
-        let current_work = self.cumulative_work();
-        let becomes_best = cumulative_work > current_work;
         if becomes_best {
             self.select_best_tip(block_id)?;
         }
-        Ok(BlockAcceptance {
+        Ok(Ok(BlockAcceptance {
             block_id,
             height,
             is_best_chain: self.tip == Some(block_id),
             cumulative_work,
-        })
+        }))
     }
 
     /// Validates a potential mempool transaction against the current UTXO set
@@ -393,11 +475,10 @@ impl Blockchain {
     ) -> Result<(Hash, u128, usize), ChainError> {
         let txid = transaction.txid()?;
         let size = transaction.encoded_size()?;
-        let mut utxos = self.utxos.clone();
-        let fee = apply_transaction(
+        let fee = validate_transaction(
             transaction,
             txid,
-            &mut utxos,
+            &self.utxos,
             self.params.max_transaction_size,
         )?;
         Ok((txid, fee, size))
@@ -450,6 +531,68 @@ impl Blockchain {
         Ok(node)
     }
 
+    fn utxo_operations_for_tip(
+        &self,
+        parent_id: Option<Hash>,
+        candidate_changes: &UtxoChanges,
+    ) -> Result<Vec<UtxoOperation>, ChainError> {
+        let mut attaching = Vec::new();
+        let mut cursor = parent_id;
+        let common_height = loop {
+            let Some(id) = cursor else {
+                break None;
+            };
+            let node = self.nodes.get(&id).ok_or(ChainError::MissingParent)?;
+            if usize::try_from(node.height)
+                .ok()
+                .and_then(|height| self.canonical_ids.get(height))
+                == Some(&id)
+            {
+                break Some(node.height);
+            }
+            attaching.push(&node.utxo_changes);
+            cursor = node.parent;
+        };
+        attaching.reverse();
+
+        let common_len = common_height
+            .map(|height| {
+                height
+                    .checked_add(1)
+                    .and_then(|length| usize::try_from(length).ok())
+                    .ok_or(ChainError::HeightOverflow)
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let mut operations = Vec::new();
+
+        for id in self.canonical_ids[common_len..].iter().rev() {
+            let changes = &self
+                .nodes
+                .get(id)
+                .ok_or(ChainError::MissingParent)?
+                .utxo_changes;
+            for (outpoint, output) in &changes.created {
+                operations.push(UtxoOperation::Remove(*outpoint, *output));
+            }
+            for (outpoint, output) in &changes.spent {
+                operations.push(UtxoOperation::Insert(*outpoint, *output));
+            }
+        }
+        for changes in attaching
+            .into_iter()
+            .chain(std::iter::once(candidate_changes))
+        {
+            for (outpoint, output) in &changes.spent {
+                operations.push(UtxoOperation::Remove(*outpoint, *output));
+            }
+            for (outpoint, output) in &changes.created {
+                operations.push(UtxoOperation::Insert(*outpoint, *output));
+            }
+        }
+        Ok(operations)
+    }
+
     fn select_best_tip(&mut self, tip: Hash) -> Result<(), ChainError> {
         let next_utxos = self
             .nodes
@@ -457,32 +600,63 @@ impl Blockchain {
             .ok_or(ChainError::MissingParent)?
             .utxos
             .clone();
-        let mut path = Vec::new();
-        let mut canonical_ids = Vec::new();
-        let mut canonical_transactions = HashSet::new();
-        let mut canonical_transaction_heights = HashMap::new();
+
+        let mut attaching = Vec::new();
         let mut cursor = Some(tip);
-        while let Some(id) = cursor {
+        let common_height = loop {
+            let Some(id) = cursor else {
+                break None;
+            };
             let node = self.nodes.get(&id).ok_or(ChainError::MissingParent)?;
-            path.push(node.block.clone());
-            canonical_ids.push(id);
-            let coinbase_id = node.block.coinbase.txid()?;
-            canonical_transactions.insert(coinbase_id);
-            canonical_transaction_heights.insert(coinbase_id, node.height);
-            for transaction in &node.block.transactions {
-                let txid = transaction.txid()?;
-                canonical_transactions.insert(txid);
-                canonical_transaction_heights.insert(txid, node.height);
+            if usize::try_from(node.height)
+                .ok()
+                .and_then(|height| self.canonical_ids.get(height))
+                == Some(&id)
+            {
+                break Some(node.height);
             }
+            let mut transaction_ids = Vec::with_capacity(node.block.transactions.len() + 1);
+            transaction_ids.push(node.block.coinbase.txid()?);
+            for transaction in &node.block.transactions {
+                transaction_ids.push(transaction.txid()?);
+            }
+            attaching.push((id, node.block.clone(), node.height, transaction_ids));
             cursor = node.parent;
+        };
+        attaching.reverse();
+
+        let common_len = common_height
+            .map(|height| {
+                height
+                    .checked_add(1)
+                    .and_then(|length| usize::try_from(length).ok())
+                    .ok_or(ChainError::HeightOverflow)
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let mut detached_transaction_ids = Vec::new();
+        for block in &self.blocks[common_len..] {
+            detached_transaction_ids.push(block.coinbase.txid()?);
+            for transaction in &block.transactions {
+                detached_transaction_ids.push(transaction.txid()?);
+            }
         }
-        path.reverse();
-        canonical_ids.reverse();
+
+        for txid in detached_transaction_ids {
+            self.canonical_transactions.remove(&txid);
+            self.canonical_transaction_heights.remove(&txid);
+        }
+        self.blocks.truncate(common_len);
+        self.canonical_ids.truncate(common_len);
+        for (id, block, height, transaction_ids) in attaching {
+            for txid in transaction_ids {
+                self.canonical_transactions.insert(txid);
+                self.canonical_transaction_heights.insert(txid, height);
+            }
+            self.canonical_ids.push(id);
+            self.blocks.push(block);
+        }
         self.utxos = next_utxos;
-        self.blocks = path;
-        self.canonical_ids = canonical_ids;
-        self.canonical_transactions = canonical_transactions;
-        self.canonical_transaction_heights = canonical_transaction_heights;
         self.tip = Some(tip);
         Ok(())
     }
@@ -508,7 +682,28 @@ fn target_from_biguint(target: BigUint) -> Result<Hash, ChainError> {
 fn apply_transaction(
     transaction: &Transaction,
     txid: Hash,
-    utxos: &mut HashMap<OutPoint, TxOutput>,
+    utxos: &mut PersistentHashMap<OutPoint, TxOutput>,
+    max_size: usize,
+    changes: &mut UtxoChanges,
+) -> Result<u128, ChainError> {
+    let fee = validate_transaction(transaction, txid, utxos, max_size)?;
+    for input in &transaction.inputs {
+        let previous = utxos
+            .remove(&input.previous_output)
+            .ok_or(ChainError::MissingInput)?;
+        if changes.created.remove(&input.previous_output).is_none() {
+            changes.spent.insert(input.previous_output, previous);
+        }
+    }
+    add_outputs(txid, &transaction.outputs, utxos, changes)?;
+    Ok(fee)
+}
+
+/// Checks a transaction without changing the branch's shared UTXO snapshot.
+fn validate_transaction(
+    transaction: &Transaction,
+    txid: Hash,
+    utxos: &PersistentHashMap<OutPoint, TxOutput>,
     max_size: usize,
 ) -> Result<u128, ChainError> {
     if transaction.inputs.is_empty() {
@@ -553,17 +748,25 @@ fn apply_transaction(
         });
     }
 
-    for input in &transaction.inputs {
-        utxos.remove(&input.previous_output);
+    for (index, _) in transaction.outputs.iter().enumerate() {
+        let output_index = u32::try_from(index).map_err(|_| ChainError::AmountOverflow)?;
+        let outpoint = OutPoint {
+            transaction_id: txid,
+            output_index,
+        };
+        if utxos.contains_key(&outpoint) && !seen_inputs.contains(&outpoint) {
+            return Err(ChainError::DuplicateOutput);
+        }
     }
-    add_outputs(txid, &transaction.outputs, utxos)?;
+
     Ok(input_value - output_value)
 }
 
 fn add_outputs(
     txid: Hash,
     outputs: &[TxOutput],
-    utxos: &mut HashMap<OutPoint, TxOutput>,
+    utxos: &mut PersistentHashMap<OutPoint, TxOutput>,
+    changes: &mut UtxoChanges,
 ) -> Result<(), ChainError> {
     for (index, output) in outputs.iter().enumerate() {
         let output_index = u32::try_from(index).map_err(|_| ChainError::AmountOverflow)?;
@@ -574,6 +777,7 @@ fn add_outputs(
         if utxos.insert(outpoint, *output).is_some() {
             return Err(ChainError::DuplicateOutput);
         }
+        changes.created.insert(outpoint, *output);
     }
     Ok(())
 }
@@ -721,7 +925,7 @@ mod tests {
     use super::*;
     use crate::{
         block::{CoinbaseTransaction, RandomXEngine},
-        crypto::{KeyPair, SignatureSuite},
+        crypto::{Address, KeyPair, SignatureSuite},
         transaction::{OutPoint, TxOutput},
     };
 
@@ -743,6 +947,14 @@ mod tests {
             target: [0xff; 32],
             ..ConsensusParams::default()
         });
+        assert!(matches!(
+            chain.append_at_with_hook(block.clone(), &randomx, 1, |_, _, _, _| {
+                Err("disk full")
+            }),
+            Ok(Err("disk full"))
+        ));
+        assert_eq!(chain.known_block_count(), 0);
+
         let accepted = chain.append_at(block, &randomx, 1).unwrap();
         assert_eq!(chain.tip(), Some(accepted.block_id));
         assert!(accepted.is_best_chain);
@@ -764,7 +976,14 @@ mod tests {
                 CoinbaseTransaction {
                     height: 1,
                     outputs: vec![TxOutput {
-                        address: miner.address(),
+                        address: if nonce == 2 {
+                            Address {
+                                suite: SignatureSuite::MlDsa65,
+                                public_key_hash: [9; 32],
+                            }
+                        } else {
+                            miner.address()
+                        },
                         amount: BLOCK_SUBSIDY,
                     }],
                 },
@@ -795,6 +1014,18 @@ mod tests {
         } else {
             first_fork_id
         };
+        let detached_coinbase_id = chain
+            .get_block(&winning_parent)
+            .unwrap()
+            .coinbase
+            .txid()
+            .unwrap();
+        let winning_parent_coinbase_id = chain
+            .get_block(&losing_parent)
+            .unwrap()
+            .coinbase
+            .txid()
+            .unwrap();
         let mut winning_child = Block::new(
             losing_parent,
             2,
@@ -819,6 +1050,11 @@ mod tests {
         assert_eq!(chain.tip(), Some(winning_child_id));
         assert_eq!(chain.blocks().len(), 3);
         assert_eq!(chain.transaction_confirmations(&coinbase_id), Some(3));
+        assert_eq!(chain.transaction_confirmations(&detached_coinbase_id), None);
+        assert_eq!(
+            chain.transaction_confirmations(&winning_parent_coinbase_id),
+            Some(2)
+        );
         assert_eq!(
             chain.transaction_confirmations(&winning_child_coinbase_id),
             Some(1)
@@ -1065,7 +1301,8 @@ mod tests {
                     parent,
                     height,
                     cumulative_work: BigUint::from(height + 1),
-                    utxos: HashMap::new(),
+                    utxos: PersistentHashMap::new(),
+                    utxo_changes: UtxoChanges::default(),
                 },
             );
         }
@@ -1083,7 +1320,7 @@ mod tests {
             transaction_id: [3; 32],
             output_index: 0,
         };
-        let mut utxos = HashMap::from([(
+        let mut utxos = PersistentHashMap::from(vec![(
             outpoint,
             TxOutput {
                 address: keys.address(),
@@ -1100,7 +1337,19 @@ mod tests {
         )
         .unwrap();
         let txid = tx.txid().unwrap();
-        let fee = apply_transaction(&tx, txid, &mut utxos, MAX_TRANSACTION_SIZE).unwrap();
+        assert_eq!(
+            validate_transaction(&tx, txid, &utxos, MAX_TRANSACTION_SIZE).unwrap(),
+            1
+        );
+        assert!(utxos.contains_key(&outpoint));
+        let fee = apply_transaction(
+            &tx,
+            txid,
+            &mut utxos,
+            MAX_TRANSACTION_SIZE,
+            &mut UtxoChanges::default(),
+        )
+        .unwrap();
         assert_eq!(fee, 1);
         assert!(!utxos.contains_key(&outpoint));
         assert_eq!(
@@ -1111,7 +1360,7 @@ mod tests {
             Some(&tx.outputs[0])
         );
 
-        let mut wrong_owner = HashMap::from([(
+        let mut wrong_owner = PersistentHashMap::from(vec![(
             outpoint,
             TxOutput {
                 address: Address {
@@ -1122,7 +1371,13 @@ mod tests {
             },
         )]);
         assert!(matches!(
-            apply_transaction(&tx, txid, &mut wrong_owner, MAX_TRANSACTION_SIZE),
+            apply_transaction(
+                &tx,
+                txid,
+                &mut wrong_owner,
+                MAX_TRANSACTION_SIZE,
+                &mut UtxoChanges::default()
+            ),
             Err(ChainError::PublicKeyHashMismatch)
         ));
         assert_eq!(wrong_owner.len(), 1);
@@ -1136,7 +1391,7 @@ mod tests {
             &[&keys],
         )
         .unwrap();
-        let mut state = HashMap::from([(
+        let mut state = PersistentHashMap::from(vec![(
             outpoint,
             TxOutput {
                 address: keys.address(),
@@ -1148,7 +1403,8 @@ mod tests {
                 &too_much,
                 too_much.txid().unwrap(),
                 &mut state,
-                MAX_TRANSACTION_SIZE
+                MAX_TRANSACTION_SIZE,
+                &mut UtxoChanges::default()
             ),
             Err(ChainError::InsufficientInputValue { .. })
         ));
@@ -1183,7 +1439,7 @@ mod tests {
             &[&keys, &keys],
         )
         .unwrap();
-        let mut state = HashMap::from([(
+        let mut state = PersistentHashMap::from(vec![(
             outpoint,
             TxOutput {
                 address: keys.address(),
@@ -1191,7 +1447,13 @@ mod tests {
             },
         )]);
         assert!(matches!(
-            apply_transaction(&tx, tx.txid().unwrap(), &mut state, MAX_TRANSACTION_SIZE),
+            apply_transaction(
+                &tx,
+                tx.txid().unwrap(),
+                &mut state,
+                MAX_TRANSACTION_SIZE,
+                &mut UtxoChanges::default()
+            ),
             Err(ChainError::DuplicateInput)
         ));
         assert_eq!(state.len(), 1);
@@ -1199,8 +1461,9 @@ mod tests {
             apply_transaction(
                 &tx,
                 tx.txid().unwrap(),
-                &mut HashMap::new(),
-                MAX_TRANSACTION_SIZE
+                &mut PersistentHashMap::new(),
+                MAX_TRANSACTION_SIZE,
+                &mut UtxoChanges::default()
             ),
             Err(ChainError::MissingInput)
         ));
@@ -1230,8 +1493,9 @@ mod tests {
             apply_transaction(
                 &oversized,
                 [0; 32],
-                &mut HashMap::new(),
-                MAX_TRANSACTION_SIZE
+                &mut PersistentHashMap::new(),
+                MAX_TRANSACTION_SIZE,
+                &mut UtxoChanges::default()
             ),
             Err(ChainError::TransactionTooLarge { .. })
         ));

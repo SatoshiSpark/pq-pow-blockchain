@@ -24,6 +24,7 @@ use crate::{
     },
     storage::{BlockStore, StoreError},
     transaction::{OutPoint, Transaction, TxOutput},
+    utxo::{UtxoStore, UtxoStoreError},
 };
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,6 +56,7 @@ pub struct Node {
     chain: Blockchain,
     randomx: RandomXEngine,
     store: BlockStore,
+    utxo_store: UtxoStore,
     mempool: BTreeMap<Hash, MempoolEntry>,
     mempool_spent: HashSet<OutPoint>,
     peers: Vec<SocketAddr>,
@@ -85,16 +87,24 @@ impl Node {
         params: ConsensusParams,
         randomx_key: &[u8],
     ) -> Result<Self, NodeError> {
+        let directory = directory.as_ref();
         let store = BlockStore::open(directory)?;
         let randomx = RandomXEngine::new(randomx_key)?;
         let mut chain = Blockchain::new(params);
-        for block in store.load_all()? {
-            chain.append(block, &randomx)?;
+        store.visit_blocks(|block| chain.append(block, &randomx).map(|_| ()))??;
+        let utxo_store = UtxoStore::open(directory)?;
+        if !utxo_store.matches_chain_state(
+            chain.tip(),
+            chain.utxo_count(),
+            |outpoint, output| chain.utxo(outpoint) == Some(output),
+        )? {
+            utxo_store.replace_all(chain.utxos(), chain.tip())?;
         }
         Ok(Self {
             chain,
             randomx,
             store,
+            utxo_store,
             mempool: BTreeMap::new(),
             mempool_spent: HashSet::new(),
             peers: Vec::new(),
@@ -112,6 +122,11 @@ impl Node {
     /// Returns read-only access to the validated chain.
     pub fn chain(&self) -> &Blockchain {
         &self.chain
+    }
+
+    /// Reads an output from the durable best-chain UTXO database.
+    pub fn stored_utxo(&self, outpoint: &OutPoint) -> Result<Option<TxOutput>, NodeError> {
+        Ok(self.utxo_store.get(outpoint)?)
     }
 
     /// Returns the number of unconfirmed transactions in the mempool.
@@ -798,10 +813,17 @@ impl Node {
             }
             return Err(NodeError::BlockBodyMismatch);
         }
-        let mut candidate = self.chain.clone();
-        let acceptance = candidate.append(block.clone(), &self.randomx)?;
-        self.store.save(&block_id, &block)?;
-        self.chain = candidate;
+        let store = &self.store;
+        let utxo_store = &self.utxo_store;
+        let acceptance = self.chain.append_with_hook(
+            block,
+            &self.randomx,
+            |id, block, operations, tip| {
+                store.save(id, block)?;
+                utxo_store.apply(operations, tip)?;
+                Ok::<(), NodeError>(())
+            },
+        )??;
         if acceptance.is_best_chain {
             self.revalidate_mempool();
         }
@@ -972,6 +994,9 @@ pub enum NodeError {
     /// Block archive access failed.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// Persistent UTXO database access failed.
+    #[error(transparent)]
+    UtxoStore(#[from] UtxoStoreError),
     /// Peer protocol communication failed.
     #[error(transparent)]
     P2p(#[from] P2pError),
@@ -1266,6 +1291,175 @@ mod tests {
             reloaded.chain().get_transaction(&coinbase_id),
             Some(StoredTransaction::Coinbase(_))
         ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn durable_utxos_follow_spends_and_best_chain_reorganizations() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "pq-pow-blockchain-utxo-reorg-{}-{nonce}",
+            std::process::id()
+        ));
+        let params = ConsensusParams {
+            target: [0xff; 32],
+            ..ConsensusParams::default()
+        };
+        let mut node = Node::open(&directory, params, RANDOMX_KEY).unwrap();
+        let miner = KeyPair::generate(SignatureSuite::MlDsa44).unwrap();
+        let main_recipient = KeyPair::generate(SignatureSuite::MlDsa65).unwrap();
+        let side_recipient = KeyPair::generate(SignatureSuite::MlDsa87).unwrap();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let mut genesis = Block::new(
+            [0; 32],
+            0,
+            timestamp,
+            params.target,
+            0,
+            CoinbaseTransaction {
+                height: 0,
+                outputs: vec![TxOutput {
+                    address: miner.address(),
+                    amount: BLOCK_SUBSIDY,
+                }],
+            },
+            vec![],
+        )
+        .unwrap();
+        genesis.mine(&node.randomx, 1).unwrap();
+        let genesis_id = node.submit_block(genesis.clone()).unwrap().block_id;
+        let genesis_outpoint = OutPoint {
+            transaction_id: genesis.coinbase.txid().unwrap(),
+            output_index: 0,
+        };
+        assert_eq!(
+            node.stored_utxo(&genesis_outpoint).unwrap(),
+            Some(genesis.coinbase.outputs[0])
+        );
+
+        let main_transaction = Transaction::sign(
+            &[genesis_outpoint],
+            vec![TxOutput {
+                address: main_recipient.address(),
+                amount: BLOCK_SUBSIDY - 1,
+            }],
+            &[&miner],
+        )
+        .unwrap();
+        let main_txid = main_transaction.txid().unwrap();
+        let mut main_block = Block::new(
+            genesis_id,
+            1,
+            timestamp,
+            params.target,
+            0,
+            CoinbaseTransaction {
+                height: 1,
+                outputs: vec![TxOutput {
+                    address: miner.address(),
+                    amount: BLOCK_SUBSIDY + 1,
+                }],
+            },
+            vec![main_transaction],
+        )
+        .unwrap();
+        main_block.mine(&node.randomx, 1).unwrap();
+        let main_id = node.submit_block(main_block.clone()).unwrap().block_id;
+        let main_tx_outpoint = OutPoint {
+            transaction_id: main_txid,
+            output_index: 0,
+        };
+        let main_coinbase_outpoint = OutPoint {
+            transaction_id: main_block.coinbase.txid().unwrap(),
+            output_index: 0,
+        };
+        assert_eq!(node.stored_utxo(&genesis_outpoint).unwrap(), None);
+        assert_eq!(
+            node.stored_utxo(&main_tx_outpoint).unwrap(),
+            Some(main_block.transactions[0].outputs[0])
+        );
+
+        let side_transaction = Transaction::sign(
+            &[genesis_outpoint],
+            vec![TxOutput {
+                address: side_recipient.address(),
+                amount: BLOCK_SUBSIDY - 2,
+            }],
+            &[&miner],
+        )
+        .unwrap();
+        let side_txid = side_transaction.txid().unwrap();
+        let mut side_block = Block::new(
+            genesis_id,
+            1,
+            timestamp,
+            params.target,
+            1,
+            CoinbaseTransaction {
+                height: 1,
+                outputs: vec![TxOutput {
+                    address: miner.address(),
+                    amount: BLOCK_SUBSIDY + 2,
+                }],
+            },
+            vec![side_transaction],
+        )
+        .unwrap();
+        side_block.mine(&node.randomx, 1).unwrap();
+        let side_id = node.submit_block(side_block.clone()).unwrap().block_id;
+        assert_eq!(node.chain().tip(), Some(main_id));
+        assert!(node.stored_utxo(&main_tx_outpoint).unwrap().is_some());
+        let side_tx_outpoint = OutPoint {
+            transaction_id: side_txid,
+            output_index: 0,
+        };
+        assert_eq!(node.stored_utxo(&side_tx_outpoint).unwrap(), None);
+        assert!(node.stored_utxo(&main_coinbase_outpoint).unwrap().is_some());
+
+        let mut side_child = Block::new(
+            side_id,
+            2,
+            timestamp,
+            params.target,
+            2,
+            CoinbaseTransaction {
+                height: 2,
+                outputs: vec![TxOutput {
+                    address: miner.address(),
+                    amount: BLOCK_SUBSIDY,
+                }],
+            },
+            vec![],
+        )
+        .unwrap();
+        let side_child_coinbase = OutPoint {
+            transaction_id: side_child.coinbase.txid().unwrap(),
+            output_index: 0,
+        };
+        side_child.mine(&node.randomx, 1).unwrap();
+        node.submit_block(side_child).unwrap();
+        assert_ne!(node.chain().tip(), Some(main_id));
+        assert_eq!(node.stored_utxo(&main_tx_outpoint).unwrap(), None);
+        assert_eq!(node.stored_utxo(&main_coinbase_outpoint).unwrap(), None);
+        assert_eq!(
+            node.stored_utxo(&side_tx_outpoint).unwrap(),
+            Some(side_block.transactions[0].outputs[0])
+        );
+        assert!(node.stored_utxo(&side_child_coinbase).unwrap().is_some());
+
+        drop(node);
+        let reloaded = Node::open(&directory, params, RANDOMX_KEY).unwrap();
+        assert_eq!(
+            reloaded.stored_utxo(&side_tx_outpoint).unwrap(),
+            Some(side_block.transactions[0].outputs[0])
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 

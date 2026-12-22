@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashSet,
+    convert::Infallible,
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -65,6 +66,24 @@ impl BlockStore {
     /// A malformed or unreadable file is returned as an error rather than
     /// silently omitted from the reconstructed chain.
     pub fn load_all(&self) -> Result<Vec<Block>, StoreError> {
+        let mut blocks = Vec::new();
+        match self.visit_blocks(|block| {
+            blocks.push(block);
+            Ok::<(), Infallible>(())
+        })? {
+            Ok(()) => Ok(blocks),
+            Err(never) => match never {},
+        }
+    }
+
+    /// Reads blocks one at a time in acceptance order.
+    ///
+    /// The nested result distinguishes archive failures from errors returned
+    /// by the visitor, without buffering the complete archive in memory.
+    pub fn visit_blocks<E>(
+        &self,
+        mut visitor: impl FnMut(Block) -> Result<(), E>,
+    ) -> Result<Result<(), E>, StoreError> {
         let mut paths = Vec::new();
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
@@ -76,7 +95,6 @@ impl BlockStore {
         }
         paths.sort();
 
-        let mut blocks = Vec::with_capacity(paths.len());
         let mut ordered_files = HashSet::new();
         let order_path = self.order_path();
         if order_path.exists() {
@@ -96,7 +114,10 @@ impl BlockStore {
                         StoreError::Io(error)
                     }
                 })?;
-                blocks.push(serde_json::from_slice(&bytes)?);
+                let block = serde_json::from_slice(&bytes)?;
+                if let Err(error) = visitor(block) {
+                    return Ok(Err(error));
+                }
                 ordered_files.insert(path);
             }
         }
@@ -115,8 +136,12 @@ impl BlockStore {
                 .then_with(|| left.header.previous_block.cmp(&right.header.previous_block))
                 .then_with(|| left.header.merkle_root.cmp(&right.header.merkle_root))
         });
-        blocks.extend(unordered);
-        Ok(blocks)
+        for block in unordered {
+            if let Err(error) = visitor(block) {
+                return Ok(Err(error));
+            }
+        }
+        Ok(Ok(()))
     }
 
     fn order_path(&self) -> PathBuf {

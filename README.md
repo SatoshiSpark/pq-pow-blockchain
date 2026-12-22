@@ -73,11 +73,15 @@ console or a live status dashboard.
 | `BIND_ADDR` | Numeric IP-and-port address to listen on. | `127.0.0.1:18444` |
 | `PEER_HOST:PORT` | Optional peer seed; repeat for more peers. Hostnames are resolved at startup. | None |
 
-The node's archive is written under `DATA_DIR/blocks`. The `blocks` directory
-contains one JSON file per accepted block, including valid side branches, plus
-an arrival-order file used to preserve equal-work fork preference. On restart,
-the node reloads and revalidates the archived blocks before serving requests.
-The mempool is **not** persisted.
+The node's block archive is written under `DATA_DIR/blocks`. It contains one
+JSON file per accepted block, including valid side branches, plus an
+arrival-order file used to preserve equal-work fork preference. The node also
+keeps `DATA_DIR/utxo.redb`, a redb database containing the materialized
+best-chain UTXO set. Each accepted block commits its UTXO additions/removals
+and best-chain tip in one database transaction; reorgs undo detached blocks
+and apply the new branch in order. On restart, the node revalidates the block
+archive and checks or rebuilds the UTXO database before serving requests. The
+mempool is **not** persisted.
 
 If you run the node binary without `--node`, it prints the usage line and
 defaults. For example:
@@ -628,8 +632,13 @@ wallet. The main operational and security work still required includes:
 - The node synchronizes during startup only. There is no background resync,
   durable mempool, or pool-mining protocol. Address queries and explorer pages
   scan the selected chain rather than using a persistent address index.
-- Each known branch keeps a full UTXO snapshot in memory. The file-per-block
-  archive has no pruning or indexed database.
+- Branch UTXO snapshots structurally share unchanged map nodes, and canonical
+  reorganizations update transaction indexes only across the changed suffix.
+  The durable `utxo.redb` table is keyed by transaction ID and output index;
+  transitions verify removed outputs and commit atomically.
+  The block archive remains one JSON file per block and has no pruning or
+  indexed block database. Startup replays that archive in acceptance order
+  without buffering the whole modern archive's block bodies in memory.
 - The wallet is a basic encrypted key store and transaction CLI, not an
   audited hardware wallet or recovery system. It has no coin control,
   fee-bumping workflow, or checksum address format.

@@ -241,10 +241,17 @@ impl Transaction {
     /// UTXO ownership, duplicate inputs, and value conservation are consensus
     /// checks performed by the chain validator.
     pub fn verify_signatures(&self) -> Result<(), CryptoError> {
+        let previous_outputs: Vec<_> = self
+            .inputs
+            .iter()
+            .map(|input| input.previous_output)
+            .collect();
+        let body = encode_body(&previous_outputs, &self.outputs)
+            .map_err(|_| CryptoError::InvalidSignature)?;
+        let digest = signing_digest(&body);
         for (index, input) in self.inputs.iter().enumerate() {
-            let message = self
-                .signing_message(index)
-                .ok_or(CryptoError::InvalidSignature)?;
+            let index = u32::try_from(index).map_err(|_| CryptoError::InvalidSignature)?;
+            let message = input_signing_message(digest, index, input.suite);
             verify(input.suite, &input.public_key, &message, &input.signature)?;
         }
         Ok(())
