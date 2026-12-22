@@ -14,7 +14,7 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use thiserror::Error;
@@ -257,29 +257,79 @@ pub fn run_miner(
     mode: RandomXMode,
     poll_interval: Duration,
 ) -> Result<(), MinerError> {
+    run_miner_with_shutdown(
+        node_address,
+        payout,
+        threads,
+        mode,
+        poll_interval,
+        Arc::new(AtomicBool::new(false)),
+        |event| match event {
+            MinerEvent::Started { height } => {
+                eprintln!("Mining height {height} with {threads} workers ({mode:?} mode)")
+            }
+            MinerEvent::BlockAccepted { id, is_best_chain } => eprintln!(
+                "Accepted block {} (best chain: {is_best_chain})",
+                encode_hex(&id)
+            ),
+            MinerEvent::BlockRejected { reason } => {
+                eprintln!("Node rejected mined block: {reason}")
+            }
+            MinerEvent::Stopped => {}
+        },
+    )
+}
+
+/// Runs a solo miner until `shutdown` is set or an unrecoverable error occurs.
+///
+/// The callback is invoked for mining lifecycle and block-submission updates.
+/// Cancellation is checked between node requests and at least every 100 ms
+/// while workers are searching.
+pub fn run_miner_with_shutdown(
+    node_address: SocketAddr,
+    payout: &dyn PayoutProvider,
+    threads: usize,
+    mode: RandomXMode,
+    poll_interval: Duration,
+    shutdown: Arc<AtomicBool>,
+    mut on_event: impl FnMut(MinerEvent),
+) -> Result<(), MinerError> {
     if poll_interval.is_zero() {
         return Err(MinerError::InvalidConfiguration(
             "template polling interval must be positive".into(),
         ));
     }
+    if shutdown.load(Ordering::Acquire) {
+        on_event(MinerEvent::Stopped);
+        return Ok(());
+    }
     let client = P2pClient::new(node_address);
     let mut template = request_template(&client, None)?
         .ok_or_else(|| MinerError::InvalidTemplate("node returned no template".into()))?;
-    let mut known_template_id = template.template_id;
+    if shutdown.load(Ordering::Acquire) {
+        on_event(MinerEvent::Stopped);
+        return Ok(());
+    }
     let workers = MiningWorkers::new(threads, mode)?;
 
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            on_event(MinerEvent::Stopped);
+            return Ok(());
+        }
         let candidate = build_candidate_block(&template, payout)?;
         workers.set_job(template.template_id, candidate.header.clone())?;
-        eprintln!(
-            "Mining height {} with {} transactions, {} workers ({:?} mode)",
-            template.height,
-            candidate.transactions.len(),
-            threads,
-            mode
-        );
+        on_event(MinerEvent::Started {
+            height: template.height,
+        });
+        let mut last_template_check = Instant::now();
         loop {
-            match workers.events.recv_timeout(poll_interval) {
+            if shutdown.load(Ordering::Acquire) {
+                on_event(MinerEvent::Stopped);
+                return Ok(());
+            }
+            let check_interval = poll_interval.min(Duration::from_millis(100));
+            match workers.events.recv_timeout(check_interval) {
                 Ok(WorkerEvent::Found { template_id, nonce })
                     if template_id == template.template_id =>
                 {
@@ -292,26 +342,30 @@ pub fn run_miner(
                             is_best_chain,
                             ..
                         }) if object == "block" => {
-                            eprintln!(
-                                "Accepted block {} (best chain: {})",
-                                encode_hex(&id),
-                                is_best_chain.unwrap_or(false)
-                            );
+                            on_event(MinerEvent::BlockAccepted {
+                                id,
+                                is_best_chain: is_best_chain.unwrap_or(false),
+                            });
                         }
                         Ok(Message::Rejected { reason }) => {
-                            eprintln!("Node rejected mined block: {reason}");
+                            on_event(MinerEvent::BlockRejected { reason });
                         }
                         Ok(other) => {
                             return Err(MinerError::UnexpectedResponse(format!("{other:?}")));
                         }
                         Err(error) => {
-                            eprintln!("Could not submit mined block: {error}");
+                            on_event(MinerEvent::BlockRejected {
+                                reason: format!("could not submit mined block: {error}"),
+                            });
                         }
+                    }
+                    if shutdown.load(Ordering::Acquire) {
+                        on_event(MinerEvent::Stopped);
+                        return Ok(());
                     }
                     template = request_template(&client, None)?.ok_or_else(|| {
                         MinerError::InvalidTemplate("node returned no template".into())
                     })?;
-                    known_template_id = template.template_id;
                     break;
                 }
                 Ok(WorkerEvent::Found { .. }) => {}
@@ -322,20 +376,38 @@ pub fn run_miner(
                     ));
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(updated) = request_template(&client, Some(known_template_id))? {
-                        known_template_id = updated.template_id;
-                        if updated.previous_block != template.previous_block
-                            || updated.height != template.height
-                            || updated.target != template.target
+                    if last_template_check.elapsed() >= poll_interval {
+                        if let Some(updated) =
+                            request_template(&client, Some(template.template_id))?
                         {
-                            template = updated;
-                            break;
+                            if updated.previous_block != template.previous_block
+                                || updated.height != template.height
+                                || updated.target != template.target
+                                || updated.template_id != template.template_id
+                            {
+                                template = updated;
+                                break;
+                            }
                         }
+                        last_template_check = Instant::now();
                     }
                 }
             }
         }
     }
+}
+
+/// Events emitted by a running solo miner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MinerEvent {
+    /// Mining workers started searching a block at this height.
+    Started { height: u64 },
+    /// The node accepted a submitted block.
+    BlockAccepted { id: Hash, is_best_chain: bool },
+    /// The node rejected a block or submission failed.
+    BlockRejected { reason: String },
+    /// Mining stopped after a shutdown request.
+    Stopped,
 }
 
 fn request_template(
@@ -584,6 +656,33 @@ mod tests {
         block::{BLOCK_SUBSIDY, DEFAULT_TARGET},
         crypto::SignatureSuite,
     };
+
+    #[test]
+    fn miner_reports_stopped_without_connecting_when_already_cancelled() {
+        let payout = WeightedPayoutProvider::new(vec![(
+            Address {
+                suite: SignatureSuite::MlDsa44,
+                public_key_hash: [1; 32],
+            },
+            1,
+        )])
+        .unwrap();
+        let shutdown = Arc::new(AtomicBool::new(true));
+        let mut events = Vec::new();
+
+        run_miner_with_shutdown(
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            &payout,
+            1,
+            RandomXMode::Light,
+            Duration::from_secs(1),
+            shutdown,
+            |event| events.push(event),
+        )
+        .unwrap();
+
+        assert_eq!(events, [MinerEvent::Stopped]);
+    }
 
     #[test]
     fn weighted_coinbase_outputs_sum_exactly_to_the_reward() {

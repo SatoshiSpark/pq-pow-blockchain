@@ -1,0 +1,36 @@
+[package]
+name = "pq-pow-wallet-app"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "pq-pow-wallet-app"
+path = "src/main.rs"
+
+[dependencies]
+directories = "6"
+pq-pow-blockchain = { path = ".." }
+zeroize = "1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-femtovg"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-18", "backend-android-activity-06", "renderer-femtovg"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[package.metadata.android]
+package = "org.satoshispark.pqpowwallet"
+apk_name = "pq-pow-wallet"
+build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"

@@ -1,0 +1,244 @@
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+
+export component WalletWindow inherits Window {
+    title: "PQ Wallet";
+    min-width: 360px;
+    min-height: 640px;
+    background: #101827;
+
+    in-out property <bool> wallet-open: false;
+    in-out property <bool> busy: false;
+    in-out property <bool> mining-running: false;
+    in-out property <string> mining-status: "Mining is stopped.";
+    in-out property <string> wallet-path: "";
+    in-out property <string> node-address: "127.0.0.1:18444";
+    in-out property <string> passphrase: "";
+    in-out property <string> confirm-passphrase: "";
+    in-out property <string> status: "Create a wallet or unlock an existing one.";
+    in-out property <string> confirmed-balance: "—";
+    in-out property <string> available-balance: "—";
+    in-out property <string> receive-address: "";
+    in-out property <[string]> addresses: [];
+    in-out property <[string]> history: [];
+    in-out property <string> recipient: "";
+    in-out property <string> amount: "";
+    in-out property <string> fee-rate: "1";
+
+    callback create-wallet(string, string, string, string);
+    callback unlock-wallet(string, string, string);
+    callback refresh();
+    callback send-payment(string, string, string);
+    callback start-mining();
+    callback stop-mining();
+    callback lock-wallet();
+
+    ScrollView {
+        width: 100%;
+        height: 100%;
+        content-width: self.width;
+
+        if !root.wallet-open: VerticalLayout {
+            padding: 28px;
+            spacing: 14px;
+
+            Text {
+                text: "PQ Wallet";
+                color: #f3f6fc;
+                font-size: 30px;
+                font-weight: 700;
+            }
+            Text {
+                text: "A local wallet for the PQ PoW network";
+                color: #a9b5c8;
+                font-size: 16px;
+            }
+
+            Text { text: "Wallet file"; color: #dce5f2; }
+            LineEdit {
+                text <=> root.wallet-path;
+                placeholder-text: "Wallet file path";
+            }
+            Text { text: "Node address"; color: #dce5f2; }
+            LineEdit {
+                text <=> root.node-address;
+                placeholder-text: "127.0.0.1:18444";
+            }
+            Text { text: "Passphrase (at least 12 characters)"; color: #dce5f2; }
+            LineEdit {
+                text <=> root.passphrase;
+                input-type: password;
+                placeholder-text: "Wallet passphrase";
+            }
+            Text { text: "Confirm passphrase when creating a wallet"; color: #dce5f2; }
+            LineEdit {
+                text <=> root.confirm-passphrase;
+                input-type: password;
+                placeholder-text: "Confirm passphrase";
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Button {
+                    text: "Unlock wallet";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.unlock-wallet(root.wallet-path, root.node-address, root.passphrase);
+                    }
+                }
+                Button {
+                    text: "Create wallet";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.create-wallet(root.wallet-path, root.node-address, root.passphrase, root.confirm-passphrase);
+                    }
+                }
+            }
+            Text {
+                text: root.status;
+                color: #b7c5d9;
+                wrap: word-wrap;
+            }
+            Rectangle { height: 1px; background: #29364a; }
+            Text {
+                text: "Your wallet file is encrypted. Keep a safe backup of it and never share your passphrase.";
+                color: #8797ad;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.wallet-open: VerticalLayout {
+            padding: 24px;
+            spacing: 14px;
+
+            HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    text: "Wallet";
+                    color: #f3f6fc;
+                    font-size: 28px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Rectangle { }
+                Button {
+                    text: "Refresh";
+                    enabled: !root.busy;
+                    clicked => { root.refresh(); }
+                }
+                Button {
+                    text: "Lock";
+                    enabled: !root.busy;
+                    clicked => { root.lock-wallet(); }
+                }
+            }
+
+            Rectangle {
+                background: #1a2638;
+                border-radius: 10px;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 8px;
+                    Text { text: "Confirmed balance"; color: #a9b5c8; }
+                    Text {
+                        text: root.confirmed-balance;
+                        color: #f3f6fc;
+                        font-size: 28px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "Available to spend: " + root.available-balance;
+                        color: #74d6a1;
+                        font-size: 16px;
+                    }
+                }
+            }
+
+            Text { text: "Receive"; color: #f3f6fc; font-size: 20px; font-weight: 700; }
+            Text {
+                text: root.receive-address;
+                color: #d6e2f2;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            for address in root.addresses: Text {
+                text: address;
+                color: #94a4ba;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            Rectangle { height: 1px; background: #29364a; }
+            Text { text: "Send"; color: #f3f6fc; font-size: 20px; font-weight: 700; }
+            LineEdit {
+                text <=> root.recipient;
+                placeholder-text: "Recipient address (suite:public-key-hash)";
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                LineEdit {
+                    text <=> root.amount;
+                    placeholder-text: "Amount in coins";
+                }
+                LineEdit {
+                    text <=> root.fee-rate;
+                    placeholder-text: "Fee rate (atomic units/byte)";
+                }
+            }
+            Button {
+                text: "Review and send";
+                enabled: !root.busy;
+                clicked => {
+                    root.send-payment(root.recipient, root.amount, root.fee-rate);
+                }
+            }
+
+            Rectangle { height: 1px; background: #29364a; }
+            Text { text: "Solo mining"; color: #f3f6fc; font-size: 20px; font-weight: 700; }
+            Text {
+                text: "Mine on the selected node and pay block rewards to your receive address.";
+                color: #a9b5c8;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Button {
+                    text: "Start mining";
+                    enabled: !root.busy && !root.mining-running;
+                    clicked => { root.start-mining(); }
+                }
+                Button {
+                    text: "Stop mining";
+                    enabled: root.mining-running;
+                    clicked => { root.stop-mining(); }
+                }
+            }
+            Text {
+                text: root.mining-status;
+                color: root.mining-running ? #74d6a1 : #b7c5d9;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "Mining uses one CPU worker and may increase battery use and device temperature.";
+                color: #8797ad;
+                wrap: word-wrap;
+            }
+
+            Rectangle { height: 1px; background: #29364a; }
+            Text { text: "Recent activity"; color: #f3f6fc; font-size: 20px; font-weight: 700; }
+            if root.history.length == 0: Text {
+                text: "No confirmed activity loaded yet.";
+                color: #94a4ba;
+            }
+            for item in root.history: Text {
+                text: item;
+                color: #c0ccdc;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            Text {
+                text: root.status;
+                color: #b7c5d9;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

@@ -24,7 +24,8 @@ pub use block::{
 pub use chain::{BlockAcceptance, Blockchain, ChainError, ConsensusParams, StoredTransaction};
 pub use crypto::{Address, Hash, KeyPair, SignatureSuite};
 pub use miner::{
-    MinerError, PayoutProvider, WeightedPayoutProvider, build_candidate_block, run_miner,
+    MinerError, MinerEvent, PayoutProvider, WeightedPayoutProvider, build_candidate_block,
+    run_miner, run_miner_with_shutdown,
 };
 pub use node::{MempoolSelection, Node, NodeError};
 pub use p2p::{

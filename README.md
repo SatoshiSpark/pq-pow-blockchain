@@ -53,13 +53,13 @@ cargo doc --no-deps
 The node executable takes positional arguments after the `--node` marker:
 
 ```text
-cargo run [--release] -- --node [DATA_DIR] [BIND_ADDR] [PEER_HOST:PORT ...]
+cargo run [--release] --bin pq-pow-blockchain -- --node [DATA_DIR] [BIND_ADDR] [PEER_HOST:PORT ...]
 ```
 
 For example, start a local node with an empty archive:
 
 ```sh
-cargo run --release -- --node ./pq-pow-data 127.0.0.1:18444
+cargo run --release --bin pq-pow-blockchain -- --node ./pq-pow-data 127.0.0.1:18444
 ```
 
 The process stays in the foreground and listens until stopped. At startup it
@@ -87,7 +87,7 @@ If you run the node binary without `--node`, it prints the usage line and
 defaults. For example:
 
 ```sh
-cargo run -- --help
+cargo run --bin pq-pow-blockchain -- --help
 ```
 
 ### 2. Connect local nodes
@@ -96,7 +96,7 @@ Use a different data directory and bind port for each node. Start the first
 node as above, then start a second one in another terminal:
 
 ```sh
-cargo run --release -- --node ./pq-pow-data-b 127.0.0.1:18445 127.0.0.1:18444
+cargo run --release --bin pq-pow-blockchain -- --node ./pq-pow-data-b 127.0.0.1:18445 127.0.0.1:18444
 ```
 
 The second node connects to the first, asks it for peer candidates, and tries to
