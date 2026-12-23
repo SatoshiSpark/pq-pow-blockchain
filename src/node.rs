@@ -3,12 +3,14 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet},
+    fs,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 use num_bigint::BigUint;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
@@ -19,8 +21,8 @@ use crate::{
     crypto::Hash,
     p2p::{
         AddressActivity, AddressSummary, AddressUtxo, BlockTemplate, MAX_ADDRESS_PAGE_SIZE,
-        MAX_BLOCKS_PER_RESPONSE, MAX_PEERS_PER_RESPONSE, MempoolTransaction, Message, P2pClient,
-        P2pError, TemplateTransaction, read_message, write_message,
+        MAX_BLOCKS_PER_RESPONSE, MAX_PEERS_PER_RESPONSE, MempoolTransaction, Message,
+        OnionPeerAddress, P2pClient, P2pError, TemplateTransaction, read_message, write_message,
     },
     storage::{BlockStore, StoreError},
     transaction::{OutPoint, Transaction, TxOutput},
@@ -57,9 +59,28 @@ pub struct Node {
     randomx: RandomXEngine,
     store: BlockStore,
     utxo_store: UtxoStore,
+    peer_cache_path: PathBuf,
     mempool: BTreeMap<Hash, MempoolEntry>,
     mempool_spent: HashSet<OutPoint>,
     peers: Vec<SocketAddr>,
+    onion_peers: Vec<OnionPeerAddress>,
+    advertised_onion_peer: Option<OnionPeerAddress>,
+    socks5_proxy: Option<SocketAddr>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct PeerCache {
+    #[serde(default)]
+    peers: Vec<SocketAddr>,
+    #[serde(default)]
+    onion_peers: Vec<OnionPeerAddress>,
+    #[serde(default)]
+    advertised_onion_peer: Option<OnionPeerAddress>,
+}
+
+enum PeerSource {
+    Socket(SocketAddr),
+    Onion(OnionPeerAddress),
 }
 
 #[derive(Default)]
@@ -74,7 +95,7 @@ impl std::fmt::Debug for Node {
             .field("chain_height", &self.chain.next_height())
             .field("tip", &self.chain.tip())
             .field("mempool_size", &self.mempool.len())
-            .field("peer_count", &self.peers.len())
+            .field("peer_count", &self.known_peer_count())
             .finish_non_exhaustive()
     }
 }
@@ -89,6 +110,21 @@ impl Node {
     ) -> Result<Self, NodeError> {
         let directory = directory.as_ref();
         let store = BlockStore::open(directory)?;
+        let peer_cache_path = directory.join("peers.json");
+        let peer_cache = load_peer_cache(&peer_cache_path)?;
+        if peer_cache.peers.len() + peer_cache.onion_peers.len() > MAX_KNOWN_PEERS {
+            return Err(NodeError::PeerCacheLimit);
+        }
+        if peer_cache.onion_peers.iter().any(|peer| !peer.is_valid()) {
+            return Err(P2pError::InvalidOnionAddress.into());
+        }
+        if peer_cache
+            .advertised_onion_peer
+            .as_ref()
+            .is_some_and(|peer| !peer.is_valid())
+        {
+            return Err(P2pError::InvalidOnionAddress.into());
+        }
         let randomx = RandomXEngine::new(randomx_key)?;
         let mut chain = Blockchain::new(params);
         store.visit_blocks(|block| chain.append(block, &randomx).map(|_| ()))??;
@@ -105,9 +141,13 @@ impl Node {
             randomx,
             store,
             utxo_store,
+            peer_cache_path,
             mempool: BTreeMap::new(),
             mempool_spent: HashSet::new(),
-            peers: Vec::new(),
+            peers: peer_cache.peers,
+            onion_peers: peer_cache.onion_peers,
+            advertised_onion_peer: peer_cache.advertised_onion_peer,
+            socks5_proxy: None,
         })
     }
 
@@ -408,11 +448,94 @@ impl Node {
         if self.peers.contains(&address) {
             return Ok(());
         }
-        if self.peers.len() == MAX_KNOWN_PEERS {
+        if self.known_peer_count() >= MAX_KNOWN_PEERS {
             return Err(NodeError::PeerLimitReached);
         }
         self.peers.push(address);
+        if let Err(error) = self.persist_peer_cache() {
+            self.peers.pop();
+            return Err(error);
+        }
         Ok(())
+    }
+
+    fn persist_peer_cache(&self) -> Result<(), NodeError> {
+        let temporary_path = self.peer_cache_path.with_extension("tmp");
+        fs::write(
+            &temporary_path,
+            serde_json::to_vec(&PeerCache {
+                peers: self.peers.clone(),
+                onion_peers: self.onion_peers.clone(),
+                advertised_onion_peer: self.advertised_onion_peer.clone(),
+            })?,
+        )?;
+        fs::rename(temporary_path, &self.peer_cache_path)?;
+        Ok(())
+    }
+
+    /// Adds a validated onion endpoint for peer exchange and optional relaying.
+    pub fn add_onion_peer(&mut self, peer: OnionPeerAddress) -> Result<(), NodeError> {
+        if !peer.is_valid() {
+            return Err(P2pError::InvalidOnionAddress.into());
+        }
+        if self.onion_peers.contains(&peer) {
+            return Ok(());
+        }
+        if self.known_peer_count() >= MAX_KNOWN_PEERS {
+            return Err(NodeError::PeerLimitReached);
+        }
+        self.onion_peers.push(peer);
+        if let Err(error) = self.persist_peer_cache() {
+            self.onion_peers.pop();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Sets the local SOCKS5 proxy used for onion peer connections.
+    pub fn set_socks5_proxy(&mut self, proxy: SocketAddr) {
+        self.socks5_proxy = Some(proxy);
+    }
+
+    /// Publishes this node's Tor v3 address in peer-exchange responses.
+    pub fn set_advertised_onion_peer(&mut self, peer: OnionPeerAddress) -> Result<(), NodeError> {
+        if !peer.is_valid() {
+            return Err(P2pError::InvalidOnionAddress.into());
+        }
+        let previous = self.advertised_onion_peer.replace(peer);
+        if let Err(error) = self.persist_peer_cache() {
+            self.advertised_onion_peer = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn known_peer_count(&self) -> usize {
+        self.peers.len() + self.onion_peers.len()
+    }
+
+    fn client_for_socket(&self, address: SocketAddr) -> P2pClient {
+        match self.socks5_proxy {
+            Some(proxy) if is_public_peer(address) => {
+                P2pClient::socket_through_socks5(proxy, address)
+            }
+            _ => P2pClient::new(address),
+        }
+    }
+
+    /// Adds a publicly routable peer learned through an untrusted discovery
+    /// source. Non-public addresses are rejected before they can be contacted.
+    pub fn add_discovered_peer(&mut self, address: SocketAddr) -> Result<bool, NodeError> {
+        if !Self::is_public_peer_address(address) || self.peers.contains(&address) {
+            return Ok(false);
+        }
+        self.add_peer(address)?;
+        Ok(true)
+    }
+
+    /// Returns whether an address is safe to try as a publicly discovered peer.
+    pub fn is_public_peer_address(address: SocketAddr) -> bool {
+        is_public_peer(address)
     }
 
     /// Returns configured and discovered peer addresses.
@@ -420,10 +543,43 @@ impl Node {
         &self.peers
     }
 
+    /// Returns configured and discovered Tor v3 peer endpoints.
+    pub fn onion_peer_addresses(&self) -> &[OnionPeerAddress] {
+        &self.onion_peers
+    }
+
+    /// Returns this node's configured onion address, if it is advertised.
+    pub fn advertised_onion_peer(&self) -> Option<&OnionPeerAddress> {
+        self.advertised_onion_peer.as_ref()
+    }
+
     /// Queries one peer for candidate addresses and adds routable, unique peers.
     pub fn discover_from(&mut self, address: SocketAddr) -> Result<usize, NodeError> {
-        let response = P2pClient::new(address).request(&Message::GetPeers)?;
-        let Message::Peers { network_id, peers } = response else {
+        self.discover_with_client(self.client_for_socket(address), PeerSource::Socket(address))
+    }
+
+    /// Queries an onion peer for candidate addresses through the configured
+    /// SOCKS5 proxy.
+    pub fn discover_onion_from(&mut self, address: OnionPeerAddress) -> Result<usize, NodeError> {
+        let proxy = self.socks5_proxy.ok_or(NodeError::Socks5ProxyRequired)?;
+        self.discover_with_client(
+            P2pClient::through_socks5(proxy, address.clone()),
+            PeerSource::Onion(address),
+        )
+    }
+
+    fn discover_with_client(
+        &mut self,
+        client: P2pClient,
+        source: PeerSource,
+    ) -> Result<usize, NodeError> {
+        let response = client.request(&Message::GetPeers)?;
+        let Message::Peers {
+            network_id,
+            peers,
+            onion_peers,
+        } = response
+        else {
             return Err(NodeError::UnexpectedPeerResponse(
                 "peer returned a non-peer-list response".into(),
             ));
@@ -434,22 +590,48 @@ impl Node {
                 actual: network_id,
             });
         }
-        if peers.len() > MAX_PEERS_PER_RESPONSE {
+        if peers.len() + onion_peers.len() > MAX_PEERS_PER_RESPONSE {
             return Err(NodeError::UnexpectedPeerResponse(
                 "peer exceeded the address-list limit".into(),
             ));
         }
-        let mut added = 0;
+        match source {
+            PeerSource::Socket(address) => match self.add_peer(address) {
+                Ok(()) | Err(NodeError::PeerLimitReached) => {}
+                Err(error) => return Err(error),
+            },
+            PeerSource::Onion(address) => match self.add_onion_peer(address) {
+                Ok(()) | Err(NodeError::PeerLimitReached) => {}
+                Err(error) => return Err(error),
+            },
+        }
+        let original_count = self.known_peer_count();
+        let original_socket_count = self.peers.len();
+        let original_onion_count = self.onion_peers.len();
         for peer in peers {
-            if peer != address && is_public_peer(peer) && !self.peers.contains(&peer) {
-                if self.peers.len() == MAX_KNOWN_PEERS {
+            if is_public_peer(peer) && !self.peers.contains(&peer) {
+                if self.known_peer_count() >= MAX_KNOWN_PEERS {
                     break;
                 }
                 self.peers.push(peer);
-                added += 1;
             }
         }
-        Ok(added)
+        for peer in onion_peers {
+            if peer.is_valid() && !self.onion_peers.contains(&peer) {
+                if self.known_peer_count() >= MAX_KNOWN_PEERS {
+                    break;
+                }
+                self.onion_peers.push(peer);
+            }
+        }
+        if self.known_peer_count() != original_count {
+            if let Err(error) = self.persist_peer_cache() {
+                self.peers.truncate(original_socket_count);
+                self.onion_peers.truncate(original_onion_count);
+                return Err(error);
+            }
+        }
+        Ok(self.known_peer_count() - original_count)
     }
 
     /// Fully validates and persists a block, then updates canonical state if
@@ -554,7 +736,16 @@ impl Node {
     /// skipped, allowing the chain validator to accept divergent side branches
     /// and perform a reorganization when their cumulative work wins.
     pub fn sync_from(&mut self, address: SocketAddr) -> Result<usize, NodeError> {
-        let client = P2pClient::new(address);
+        self.sync_with_client(self.client_for_socket(address))
+    }
+
+    /// Synchronizes from an onion peer through the configured SOCKS5 proxy.
+    pub fn sync_onion_from(&mut self, address: OnionPeerAddress) -> Result<usize, NodeError> {
+        let proxy = self.socks5_proxy.ok_or(NodeError::Socks5ProxyRequired)?;
+        self.sync_with_client(P2pClient::through_socks5(proxy, address))
+    }
+
+    fn sync_with_client(&mut self, client: P2pClient) -> Result<usize, NodeError> {
         let response = client.get_tip()?;
         let (remote_height, cumulative_work) = match response {
             Message::Tip {
@@ -665,16 +856,64 @@ impl Node {
     pub fn handle_message(&mut self, request: Message) -> Result<Message, NodeError> {
         match request {
             Message::GetTip => Ok(self.tip_message()),
-            Message::GetPeers => Ok(Message::Peers {
-                network_id: *NETWORK_ID,
-                peers: self
+            Message::GetPeers => {
+                let advertised_onion_count = usize::from(
+                    self.advertised_onion_peer
+                        .as_ref()
+                        .is_some_and(OnionPeerAddress::is_valid),
+                );
+                let peers: Vec<_> = self
                     .peers
                     .iter()
                     .copied()
                     .filter(|peer| is_public_peer(*peer))
-                    .take(MAX_PEERS_PER_RESPONSE)
-                    .collect(),
-            }),
+                    .take(MAX_PEERS_PER_RESPONSE - advertised_onion_count)
+                    .collect();
+                let remaining = MAX_PEERS_PER_RESPONSE - peers.len();
+                let mut onion_peers = Vec::with_capacity(remaining);
+                if remaining > 0
+                    && let Some(advertised) = &self.advertised_onion_peer
+                    && advertised.is_valid()
+                {
+                    onion_peers.push(advertised.clone());
+                }
+                for peer in &self.onion_peers {
+                    if onion_peers.len() == remaining {
+                        break;
+                    }
+                    if peer.is_valid() && !onion_peers.contains(peer) {
+                        onion_peers.push(peer.clone());
+                    }
+                }
+                Ok(Message::Peers {
+                    network_id: *NETWORK_ID,
+                    peers,
+                    onion_peers,
+                })
+            }
+            Message::AnnounceOnionPeer { network_id, peer } => {
+                if network_id != *NETWORK_ID {
+                    return Ok(Message::Rejected {
+                        reason: "peer announcement has a different network ID".into(),
+                    });
+                }
+                if !peer.is_valid() {
+                    return Ok(Message::Rejected {
+                        reason: "invalid Tor v3 onion peer address".into(),
+                    });
+                }
+                match self.add_onion_peer(peer) {
+                    Ok(()) => Ok(Message::OnionPeerAnnouncement {
+                        network_id: *NETWORK_ID,
+                        accepted: true,
+                    }),
+                    Err(NodeError::PeerLimitReached) => Ok(Message::OnionPeerAnnouncement {
+                        network_id: *NETWORK_ID,
+                        accepted: false,
+                    }),
+                    Err(error) => Err(error),
+                }
+            }
             Message::GetAddressSummary { address } => Ok(Message::AddressSummaryData {
                 summary: self.address_summary(address)?,
             }),
@@ -886,16 +1125,84 @@ impl Node {
         }
     }
 
+    /// Announces this node's configured onion endpoint to its known peers.
+    /// Failed sends are returned for logging and do not interrupt startup.
+    pub fn announce_onion_peer_to_known_peers(&self) -> Vec<String> {
+        let Some(peer) = self.advertised_onion_peer.clone() else {
+            return Vec::new();
+        };
+        let message = Message::AnnounceOnionPeer {
+            network_id: *NETWORK_ID,
+            peer,
+        };
+        let mut failures = Vec::new();
+        for address in &self.peers {
+            self.collect_onion_announcement_failure(
+                self.client_for_socket(*address),
+                &message,
+                &address.to_string(),
+                &mut failures,
+            );
+        }
+        if let Some(proxy) = self.socks5_proxy {
+            for address in &self.onion_peers {
+                self.collect_onion_announcement_failure(
+                    P2pClient::through_socks5(proxy, address.clone()),
+                    &message,
+                    &address.to_string(),
+                    &mut failures,
+                );
+            }
+        }
+        failures
+    }
+
+    fn collect_onion_announcement_failure(
+        &self,
+        client: P2pClient,
+        message: &Message,
+        address: &str,
+        failures: &mut Vec<String>,
+    ) {
+        match client.request(message) {
+            Ok(Message::OnionPeerAnnouncement {
+                network_id,
+                accepted: true,
+            }) if network_id == *NETWORK_ID => {}
+            Ok(Message::OnionPeerAnnouncement {
+                network_id,
+                accepted: false,
+            }) if network_id == *NETWORK_ID => {
+                failures.push(format!("{address}: peer cache is full"));
+            }
+            Ok(Message::Rejected { reason }) => failures.push(format!("{address}: {reason}")),
+            Ok(response) => failures.push(format!("{address}: unexpected response {response:?}")),
+            Err(error) => failures.push(format!("{address}: {error}")),
+        }
+    }
+
     fn relay(&self, message: &Message) -> Vec<String> {
         let mut failures = Vec::new();
         for peer in &self.peers {
-            match P2pClient::new(*peer).request(message) {
+            match self.client_for_socket(*peer).request(message) {
                 Ok(Message::Accepted { .. }) => {}
                 Ok(Message::Rejected { reason }) => {
                     failures.push(format!("{peer}: {reason}"));
                 }
                 Ok(other) => failures.push(format!("{peer}: unexpected response {other:?}")),
                 Err(error) => failures.push(format!("{peer}: {error}")),
+            }
+        }
+        if let Some(proxy) = self.socks5_proxy {
+            for peer in &self.onion_peers {
+                match P2pClient::through_socks5(proxy, peer.clone()).request(message) {
+                    Ok(Message::Accepted { .. }) => {}
+                    Ok(Message::Rejected { reason }) => {
+                        failures.push(format!("{peer}: {reason}"));
+                    }
+                    Ok(other) => failures.push(format!("{peer}: unexpected response {other:?}")),
+                    Err(error) => failures.push(format!("{peer}: {error}")),
+                }
             }
         }
         failures
@@ -976,6 +1283,17 @@ fn is_public_peer(peer: SocketAddr) -> bool {
     }
 }
 
+fn load_peer_cache(path: &Path) -> Result<PeerCache, NodeError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PeerCache::default());
+        }
+        Err(error) => return Err(NodeError::Io(error)),
+    };
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 fn accepted_block_message(accepted: BlockAcceptance, relay_failures: Vec<String>) -> Message {
     Message::Accepted {
         object: "block".into(),
@@ -1002,6 +1320,9 @@ pub enum NodeError {
     /// Persistent UTXO database access failed.
     #[error(transparent)]
     UtxoStore(#[from] UtxoStoreError),
+    /// Persistent peer-cache encoding or decoding failed.
+    #[error("peer cache JSON failed: {0}")]
+    PeerCacheJson(#[from] serde_json::Error),
     /// Peer protocol communication failed.
     #[error(transparent)]
     P2p(#[from] P2pError),
@@ -1026,6 +1347,12 @@ pub enum NodeError {
     /// The node already tracks the maximum configured/discovered peer set.
     #[error("maximum known peer count reached")]
     PeerLimitReached,
+    /// An onion peer cannot be contacted without a configured SOCKS5 proxy.
+    #[error("an onion peer requires a configured SOCKS5 proxy")]
+    Socks5ProxyRequired,
+    /// The persisted peer cache exceeds the supported peer limit.
+    #[error("persisted peer cache exceeds the maximum known peer count")]
+    PeerCacheLimit,
     /// An address query requested an unsupported page size.
     #[error("address page limit {0} is outside 1..={MAX_ADDRESS_PAGE_SIZE}")]
     InvalidAddressPage(u16),
@@ -1112,6 +1439,44 @@ mod tests {
         let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let relay_address = relay_listener.local_addr().unwrap();
         node.add_peer(relay_address).unwrap();
+        let onion_peer = OnionPeerAddress::new("a".repeat(56), 18_444).unwrap();
+        node.add_onion_peer(onion_peer.clone()).unwrap();
+        let advertised_onion = OnionPeerAddress::new("b".repeat(56), 18_444).unwrap();
+        node.set_advertised_onion_peer(advertised_onion.clone())
+            .unwrap();
+        let announced_onion = OnionPeerAddress::new("c".repeat(56), 18_444).unwrap();
+        assert!(matches!(
+        node.handle_message(Message::AnnounceOnionPeer {
+            network_id: *NETWORK_ID,
+            peer: announced_onion.clone(),
+        })
+        .unwrap(),
+        Message::OnionPeerAnnouncement {
+            network_id,
+            accepted: true,
+        } if network_id == *NETWORK_ID
+        ));
+        let mut wrong_network_id = *NETWORK_ID;
+        wrong_network_id[0] ^= 1;
+        assert!(matches!(
+            node.handle_message(Message::AnnounceOnionPeer {
+                network_id: wrong_network_id,
+                peer: OnionPeerAddress::new("d".repeat(56), 18_444).unwrap(),
+            })
+            .unwrap(),
+            Message::Rejected { .. }
+        ));
+        assert!(matches!(
+            node.handle_message(Message::AnnounceOnionPeer {
+                network_id: *NETWORK_ID,
+                peer: OnionPeerAddress {
+                    hostname: "invalid".into(),
+                    port: 18_444,
+                },
+            })
+            .unwrap(),
+            Message::Rejected { .. }
+        ));
         let relay_thread = thread::spawn(move || {
             let (mut stream, _) = relay_listener.accept().unwrap();
             let request = read_message(&mut stream).unwrap();
@@ -1189,8 +1554,19 @@ mod tests {
         ));
         assert!(matches!(
             peers,
-            Message::Peers { network_id, peers }
-                if network_id == *NETWORK_ID && peers.is_empty()
+            Message::Peers {
+                network_id,
+                peers,
+                onion_peers,
+            }
+                if network_id == *NETWORK_ID
+                    && peers.is_empty()
+                    && onion_peers
+                        == vec![
+                            advertised_onion.clone(),
+                            onion_peer.clone(),
+                            announced_onion.clone()
+                        ]
         ));
         assert!(matches!(
             block_response,
@@ -1296,6 +1672,12 @@ mod tests {
         let reloaded = Node::open(&directory, params, RANDOMX_KEY).unwrap();
         assert_eq!(reloaded.chain().tip(), Some(confirmed_block_id));
         assert_eq!(reloaded.get_block(&accepted.block_id), Some(&block));
+        assert_eq!(reloaded.peer_addresses(), &[relay_address]);
+        assert_eq!(
+            reloaded.onion_peer_addresses(),
+            &[onion_peer, announced_onion]
+        );
+        assert_eq!(reloaded.advertised_onion_peer(), Some(&advertised_onion));
         assert!(matches!(
             reloaded.chain().get_transaction(&coinbase_id),
             Some(StoredTransaction::Coinbase(_))

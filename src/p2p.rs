@@ -30,7 +30,7 @@ pub const MAX_PEERS_PER_RESPONSE: usize = 32;
 pub const MAX_ADDRESS_PAGE_SIZE: u16 = 100;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Messages supported by the initial peer protocol.
+/// Messages supported by the node's JSON peer protocol.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum Message {
@@ -38,6 +38,13 @@ pub enum Message {
     GetTip,
     /// Ask for peer addresses known by the remote node.
     GetPeers,
+    /// Ask a remote node to add this onion address to its peer cache.
+    AnnounceOnionPeer {
+        /// Public identifier of the consensus network.
+        network_id: Hash,
+        /// Onion service endpoint to share with network peers.
+        peer: OnionPeerAddress,
+    },
     /// Ask for the confirmed and currently available balance for an address.
     GetAddressSummary {
         /// Address to inspect.
@@ -67,8 +74,18 @@ pub enum Message {
     Peers {
         /// Public identifier of the consensus network.
         network_id: Hash,
-        /// Addresses, capped by [`MAX_PEERS_PER_RESPONSE`].
+        /// Public IP addresses, capped together with onion addresses.
         peers: Vec<SocketAddr>,
+        /// Tor v3 endpoints, capped together with public IP addresses.
+        #[serde(default)]
+        onion_peers: Vec<OnionPeerAddress>,
+    },
+    /// Result of a peer's onion endpoint announcement.
+    OnionPeerAnnouncement {
+        /// Public identifier of the consensus network.
+        network_id: Hash,
+        /// Whether the endpoint was accepted into the peer cache.
+        accepted: bool,
     },
     /// Confirmed and mempool-unreserved balance summary for an address.
     AddressSummaryData {
@@ -306,23 +323,118 @@ pub enum P2pError {
     /// The peer sent a message type that does not answer the request.
     #[error("unexpected P2P response: {0}")]
     UnexpectedResponse(String),
+    /// SOCKS5 negotiation or remote connection failed.
+    #[error("SOCKS5 connection failed: {0}")]
+    Socks5(String),
+    /// A Tor v3 onion endpoint was malformed.
+    #[error("invalid Tor v3 onion peer address")]
+    InvalidOnionAddress,
+}
+
+/// A Tor v3 onion service endpoint shared through peer exchange.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct OnionPeerAddress {
+    /// Lowercase 56-character v3 onion service name, without `.onion`.
+    pub hostname: String,
+    /// TCP service port.
+    pub port: u16,
+}
+
+impl OnionPeerAddress {
+    /// Parses a `hostname.onion:port` seed.
+    pub fn parse_seed(seed: &str) -> Result<Self, P2pError> {
+        let (hostname, port) = seed.rsplit_once(':').ok_or(P2pError::InvalidOnionAddress)?;
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| P2pError::InvalidOnionAddress)?;
+        let hostname = hostname.to_ascii_lowercase();
+        let hostname = hostname
+            .strip_suffix(".onion")
+            .ok_or(P2pError::InvalidOnionAddress)?;
+        Self::new(hostname, port)
+    }
+
+    /// Creates a validated Tor v3 onion endpoint.
+    pub fn new(hostname: impl Into<String>, port: u16) -> Result<Self, P2pError> {
+        let hostname = hostname.into().to_ascii_lowercase();
+        if port == 0
+            || hostname.len() != 56
+            || !hostname
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
+        {
+            return Err(P2pError::InvalidOnionAddress);
+        }
+        Ok(Self { hostname, port })
+    }
+
+    /// Whether this endpoint has a valid hostname and nonzero port.
+    pub fn is_valid(&self) -> bool {
+        Self::new(&self.hostname, self.port).is_ok()
+    }
+
+    /// Full onion hostname including the `.onion` suffix.
+    pub fn onion_hostname(&self) -> String {
+        format!("{}.onion", self.hostname)
+    }
+}
+
+impl std::fmt::Display for OnionPeerAddress {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}.onion:{}", self.hostname, self.port)
+    }
 }
 
 /// A synchronous client for one-message-per-connection peers.
 #[derive(Clone, Debug)]
 pub struct P2pClient {
-    address: SocketAddr,
+    target: P2pTarget,
+}
+
+#[derive(Clone, Debug)]
+enum P2pTarget {
+    Socket(SocketAddr),
+    ProxiedSocket {
+        proxy: SocketAddr,
+        address: SocketAddr,
+    },
+    Onion {
+        proxy: SocketAddr,
+        peer: OnionPeerAddress,
+    },
 }
 
 impl P2pClient {
     /// Creates a client for a peer socket address.
     pub const fn new(address: SocketAddr) -> Self {
-        Self { address }
+        Self {
+            target: P2pTarget::Socket(address),
+        }
+    }
+
+    /// Creates a client for an onion peer using a local SOCKS5 proxy.
+    pub fn through_socks5(proxy: SocketAddr, peer: OnionPeerAddress) -> Self {
+        Self {
+            target: P2pTarget::Onion { proxy, peer },
+        }
+    }
+
+    /// Creates a client for an IP peer through a local SOCKS5 proxy.
+    pub const fn socket_through_socks5(proxy: SocketAddr, address: SocketAddr) -> Self {
+        Self {
+            target: P2pTarget::ProxiedSocket { proxy, address },
+        }
     }
 
     /// Sends one request and reads its response.
     pub fn request(&self, message: &Message) -> Result<Message, P2pError> {
-        let mut stream = TcpStream::connect_timeout(&self.address, REQUEST_TIMEOUT)?;
+        let mut stream = match &self.target {
+            P2pTarget::Socket(address) => TcpStream::connect_timeout(address, REQUEST_TIMEOUT)?,
+            P2pTarget::ProxiedSocket { proxy, address } => {
+                connect_socket_through_socks5(*proxy, *address)?
+            }
+            P2pTarget::Onion { proxy, peer } => connect_onion_through_socks5(*proxy, peer)?,
+        };
         stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
         stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
         write_message(&mut stream, message)?;
@@ -398,6 +510,94 @@ impl P2pClient {
     }
 }
 
+fn connect_onion_through_socks5(
+    proxy: SocketAddr,
+    peer: &OnionPeerAddress,
+) -> Result<TcpStream, P2pError> {
+    if !peer.is_valid() {
+        return Err(P2pError::InvalidOnionAddress);
+    }
+    let hostname = peer.onion_hostname();
+    let hostname = hostname.as_bytes();
+    let hostname_len = u8::try_from(hostname.len()).map_err(|_| P2pError::InvalidOnionAddress)?;
+    let mut request = vec![5, 1, 0, 3, hostname_len];
+    request.extend_from_slice(hostname);
+    request.extend_from_slice(&peer.port.to_be_bytes());
+    connect_through_socks5(proxy, &request)
+}
+
+fn connect_socket_through_socks5(
+    proxy: SocketAddr,
+    address: SocketAddr,
+) -> Result<TcpStream, P2pError> {
+    let mut request = match address.ip() {
+        std::net::IpAddr::V4(ip) => {
+            let mut request = vec![5, 1, 0, 1];
+            request.extend_from_slice(&ip.octets());
+            request
+        }
+        std::net::IpAddr::V6(ip) => {
+            let mut request = vec![5, 1, 0, 4];
+            request.extend_from_slice(&ip.octets());
+            request
+        }
+    };
+    request.extend_from_slice(&address.port().to_be_bytes());
+    connect_through_socks5(proxy, &request)
+}
+
+fn connect_through_socks5(proxy: SocketAddr, request: &[u8]) -> Result<TcpStream, P2pError> {
+    let mut stream = TcpStream::connect_timeout(&proxy, REQUEST_TIMEOUT)?;
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    stream.write_all(&[5, 1, 0])?;
+    let mut method_response = [0; 2];
+    stream.read_exact(&mut method_response)?;
+    if method_response != [5, 0] {
+        return Err(P2pError::Socks5(
+            "proxy does not accept unauthenticated SOCKS5 connections".into(),
+        ));
+    }
+
+    stream.write_all(request)?;
+
+    let mut response = [0; 4];
+    stream.read_exact(&mut response)?;
+    if response[0] != 5 {
+        return Err(P2pError::Socks5(
+            "proxy returned an invalid SOCKS version".into(),
+        ));
+    }
+    if response[1] != 0 {
+        return Err(P2pError::Socks5(format!(
+            "proxy rejected the connection with status {}",
+            response[1]
+        )));
+    }
+    match response[3] {
+        1 => {
+            let mut bound_address = [0; 6];
+            stream.read_exact(&mut bound_address)?;
+        }
+        3 => {
+            let mut length = [0; 1];
+            stream.read_exact(&mut length)?;
+            let mut bound_address = vec![0; usize::from(length[0]) + 2];
+            stream.read_exact(&mut bound_address)?;
+        }
+        4 => {
+            let mut bound_address = [0; 18];
+            stream.read_exact(&mut bound_address)?;
+        }
+        address_type => {
+            return Err(P2pError::Socks5(format!(
+                "proxy returned unsupported address type {address_type}"
+            )));
+        }
+    }
+    Ok(stream)
+}
+
 /// Writes one length-prefixed JSON message.
 pub fn write_message(stream: &mut impl Write, message: &Message) -> Result<(), P2pError> {
     let payload = serde_json::to_vec(message)?;
@@ -442,6 +642,7 @@ impl From<BlockAcceptance> for Message {
 mod tests {
     use super::*;
     use crate::block::NETWORK_ID;
+    use std::{net::TcpListener, thread};
 
     #[test]
     fn protocol_messages_round_trip_through_framing() {
@@ -473,6 +674,97 @@ mod tests {
         assert!(matches!(
             read_message(&mut encoded.as_slice()).unwrap(),
             Message::Tip { network_id, .. } if network_id == *NETWORK_ID
+        ));
+    }
+
+    #[test]
+    fn onion_peer_addresses_require_v3_hostnames_and_nonzero_ports() {
+        let host = "a".repeat(56);
+        let peer = OnionPeerAddress::parse_seed(&format!("{host}.onion:18444")).unwrap();
+        assert_eq!(peer.hostname, host);
+        assert_eq!(peer.port, 18_444);
+        assert!(OnionPeerAddress::parse_seed("short.onion:18444").is_err());
+        assert!(OnionPeerAddress::parse_seed(&format!("{}.onion:0", "a".repeat(56))).is_err());
+    }
+
+    #[test]
+    fn socks5_passes_the_onion_hostname_to_the_proxy_without_local_resolution() {
+        let peer = OnionPeerAddress::new("a".repeat(56), 18_444).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+
+            let mut request = [0; 5];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 3]);
+            let mut hostname = vec![0; usize::from(request[4])];
+            stream.read_exact(&mut hostname).unwrap();
+            assert_eq!(hostname, format!("{}.onion", "a".repeat(56)).as_bytes());
+            let mut port = [0; 2];
+            stream.read_exact(&mut port).unwrap();
+            assert_eq!(u16::from_be_bytes(port), 18_444);
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+        });
+
+        let stream = connect_onion_through_socks5(proxy, &peer).unwrap();
+        drop(stream);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn socks5_can_tunnel_public_ip_peers_too() {
+        let address: SocketAddr = "198.51.100.27:18444".parse().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            stream.write_all(&[5, 0]).unwrap();
+
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 1]);
+            assert_eq!(&request[4..8], &[198, 51, 100, 27]);
+            assert_eq!(u16::from_be_bytes([request[8], request[9]]), 18_444);
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+        });
+
+        let stream = connect_socket_through_socks5(proxy, address).unwrap();
+        drop(stream);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn onion_peer_exchange_is_backward_compatible_with_old_peer_lists() {
+        let peer = OnionPeerAddress::new("a".repeat(56), 18_444).unwrap();
+        let message = Message::Peers {
+            network_id: *NETWORK_ID,
+            peers: Vec::new(),
+            onion_peers: vec![peer.clone()],
+        };
+        let mut encoded = Vec::new();
+        write_message(&mut encoded, &message).unwrap();
+        assert!(matches!(
+            read_message(&mut encoded.as_slice()).unwrap(),
+            Message::Peers { onion_peers, .. } if onion_peers == vec![peer]
+        ));
+
+        let legacy = serde_json::json!({
+            "type": "peers",
+            "payload": {
+                "network_id": *NETWORK_ID,
+                "peers": []
+            }
+        });
+        assert!(matches!(
+            serde_json::from_value::<Message>(legacy).unwrap(),
+            Message::Peers { onion_peers, .. } if onion_peers.is_empty()
         ));
     }
 

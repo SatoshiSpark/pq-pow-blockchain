@@ -74,7 +74,11 @@ console or a live status dashboard.
 | `--node` | Required marker that selects node mode. | None |
 | `DATA_DIR` | Directory for the node's block archive. | `pq-pow-data` |
 | `BIND_ADDR` | Numeric IP-and-port address to listen on. | `127.0.0.1:18444` |
-| `PEER_HOST:PORT` | Optional peer seed; repeat for more peers. Hostnames are resolved at startup. | None |
+| `PEER_HOST:PORT` | Optional socket or `v3-host.onion:PORT` seed; repeat for more peers. | None |
+| `--public-dht` | Discover public IPv4 peers through the public Mainline DHT. Disabled by default; direct UDP DHT traffic reveals your IP to DHT participants. | Off |
+| `--announce-public` | Also announce this node's public IPv4 address and P2P port on the DHT. Requires a reachable/forwarded port; implies `--public-dht`. | Off |
+| `--socks5 PROXY_ADDR` | Route outgoing public-IP and onion P2P connections through a local SOCKS5 proxy (e.g. `127.0.0.1:9050`). Private IP peers connect directly; DHT traffic is not proxied. | None |
+| `--onion-address HOST.onion:PORT` | Advertise this node's Tor v3 address in peer-exchange responses. Configure Tor's hidden-service port forwarding separately. | None |
 
 The node's block archive is written under `DATA_DIR/blocks`. It contains one
 JSON file per accepted block, including valid side branches, plus an
@@ -84,7 +88,8 @@ best-chain UTXO set. Each accepted block commits its UTXO additions/removals
 and best-chain tip in one database transaction; reorgs undo detached blocks
 and apply the new branch in order. On restart, the node revalidates the block
 archive and checks or rebuilds the UTXO database before serving requests. The
-mempool is **not** persisted.
+mempool is **not** persisted. Discovered peer addresses are cached in
+`DATA_DIR/peers.json` and reused at startup.
 
 If you run the node binary without `--node`, it prints the usage line and
 defaults. For example:
@@ -110,20 +115,96 @@ interface that accepts the desired connections (for example
 does not authenticate peers.
 
 Peer seeds may be socket addresses or hostnames with ports, such as
-`node.example.net:18444`. A seed hostname is resolved by the node binary;
-the bind address itself must be a numeric socket address. There are no
-preconfigured DNS seed domains, so a first node needs an explicitly supplied
-peer to join an existing deployment. With no peers, a node remains isolated;
-it can still mine its own valid root, but there is no built-in public chain
-checkpoint that would make that root authoritative for other nodes.
+`node.example.net:18444`; hostname seeds are resolved at startup. With
+SOCKS5 enabled, hostname seeds are still resolved locally; use an IP address or
+an onion hostname to avoid local DNS resolution. With
+`--public-dht`, a new node can discover public IPv4 endpoints through the
+existing BitTorrent Mainline DHT without a blockchain-specific DNS seed server.
+The DHT's own bootstrap nodes are external dependencies, and DHT traffic uses
+direct UDP rather than the SOCKS5 proxy. This option is off by default because
+queries reveal your public IP to DHT participants.
+
+`--announce-public` additionally publishes this node's public IPv4 endpoint.
+Only use it when the listening port is reachable from the internet (including
+any required router forwarding); the DHT cannot verify that the P2P port is
+open. Announcements expose the public IP and port. Discovery records are
+untrusted candidates: the node connects to them and checks the blockchain
+network ID before accepting them as peers.
+
+For Tor, run a local SOCKS5 proxy and pass `--socks5 127.0.0.1:9050`.
+`v3-host.onion:PORT` seeds and onion endpoints learned through peer exchange
+are connected through that proxy, with the hostname sent to Tor for resolution.
+To advertise your own onion service, configure Tor's `HiddenServicePort` to
+forward to the node's listening port and pass its hostname with
+`--onion-address HOST.onion:PORT`. Peer exchange and the local peer cache then
+spread that onion endpoint; Tor itself does not provide a searchable directory
+of onion services. A Tor-only node with no cached onion peer still needs an
+initial route to the network; using `--public-dht` can find public peers, but
+its UDP lookups are not private or Tor-routed.
+
+#### Discovery routes and privacy
+
+Here, the exposed IP is the public address seen by the remote peer or DHT
+participant. If a full-tunnel VPN carries that traffic, it is generally the
+VPN's public exit address, not the user's home address. Split tunneling,
+IPv6/UDP bypass, or DNS sent outside the tunnel can expose a different address.
+
+| Route | Manual peer needed? | How discovery works and what it exposes |
+| --- | --- | --- |
+| Configured peer seed | Yes. The operator supplies an address. | The seed is not published by this node. A direct TCP connection reveals the node's egress IP to that peer. Public-IP connections use `--socks5` when configured; private-IP peers connect directly. Hostname seeds are resolved locally even with SOCKS5, so the DNS resolver sees the lookup unless DNS is separately routed through a VPN or other protected resolver. |
+| Cached peers (`peers.json`) | Not on later starts, if peers were previously learned. | The cache is local and is not itself published. Peers are learned from configured seeds, DHT, or peer exchange. Dialing them has the same IP and DNS exposure as dialing configured seeds. A fresh node with an empty cache still needs another discovery route. |
+| Peer exchange (public IP peers) | No manual entry for each peer, but it needs one reachable peer to start. | Connected peers automatically offer candidate public IPv4 endpoints. Direct TCP connections reveal the egress IP to the remote peer; SOCKS-routed public-IP connections hide the origin from that peer, but the proxy/Tor infrastructure can observe the connection. |
+| Mainline DHT lookup (`--public-dht`) | No blockchain peer entry. | Runs automatically when enabled and uses the Mainline DHT's own bootstrap nodes. Its UDP traffic bypasses SOCKS5 and reveals the egress IP to DHT participants. It discovers public IPv4 endpoints, not onion-only peers. |
+| Public DHT announcement (`--announce-public`) | No blockchain peer entry. | When enabled, publishes the node's public IPv4 endpoint and P2P port in the DHT, exposing that endpoint to DHT participants. It also uses direct UDP. Inbound reachability may require router/VPN port forwarding; the DHT does not verify the port is reachable. |
+| Onion peer exchange / `--onion-address` | Advertising requires Tor hidden-service setup and the operator to provide its onion address. Sharing then happens automatically with reachable peers. | The `.onion` hostname is shared with peers, but does not by itself reveal the service's public IP. Connecting to an onion peer through Tor does not reveal the connecting node's IP to that peer. A Tor-only fresh node still needs a manually supplied, cached, or otherwise known onion peer: Tor has no network-wide searchable directory for this blockchain. |
+
+`--socks5` applies to peer TCP connections, not DHT UDP. For public-IP peers
+routed through a Tor SOCKS proxy, the peer sees the Tor exit address; the Tor
+network and local proxy still handle the traffic. Private-IP peer connections
+bypass SOCKS5. Onion connections through Tor hide the connecting IP from the
+onion peer, but do not protect separate direct TCP or DHT traffic.
+
+To join without manually supplying a peer, enable DHT lookup:
+
+```sh
+cargo run --release --bin pq-pow-blockchain -- \
+  --node ./pq-pow-data 127.0.0.1:18444 --public-dht
+```
+
+To publish a reachable public IPv4 endpoint as well, use a public or wildcard
+IPv4 bind address and opt into announcement:
+
+```sh
+cargo run --release --bin pq-pow-blockchain -- \
+  --node ./pq-pow-data 0.0.0.0:18444 --announce-public
+```
+
+For SOCKS-routed peer connections and onion peer exchange:
+
+```sh
+cargo run --release --bin pq-pow-blockchain -- \
+  --node ./pq-pow-data 127.0.0.1:18444 --public-dht \
+  --socks5 127.0.0.1:9050 \
+  --onion-address '<56-char-v3-host>.onion:18444'
+```
+
+Replace the placeholder with the hostname from your Tor hidden-service
+directory.
+
+The public DHT lookup in that example still uses direct UDP and reveals the
+node's IP to DHT participants; the SOCKS proxy applies to TCP peer connections.
+The advertised onion service must be configured and reachable; the node does
+not create or manage Tor hidden services.
 
 ### 3. What the node does at startup and while running
 
 On startup, a node:
 
 1. Opens its archive and revalidates saved blocks.
-2. Resolves each configured seed, asks reachable peers for public peer
-   candidates, and tries the resulting peers.
+2. Loads cached peers, resolves configured seeds, optionally queries the
+   public DHT, and asks reachable peers for public and onion peer candidates.
+   If `--onion-address` is set, it also announces that endpoint to reachable
+   peers, which cache it and can share it in later peer exchanges.
 3. Synchronizes from a peer only if that peer advertises more cumulative work.
    The current protocol requests one block per request, starting at height
    zero; this is simple but can be slow for a long history.
@@ -137,11 +218,12 @@ embedded API. Failed peer relays are reported in the acceptance response and
 do not undo local acceptance.
 
 Addresses received through peer gossip are treated as untrusted candidates.
-Loopback, private, link-local, multicast, unspecified, and broadcast addresses
-are filtered from gossip; remaining addresses are still only candidates and
-may be unreachable. Explicit peer seeds can be private addresses, which is
-useful for local testing. The node keeps at most 64 known peers and shares at
-most 32 per response.
+Loopback, private, link-local, multicast, unspecified, and broadcast IP
+addresses are filtered from gossip; onion endpoints must be syntactically valid
+Tor v3 hostnames. All discovered endpoints are still untrusted and may be
+unreachable. Explicit IP peer seeds can be private addresses, which is useful
+for local testing. The node keeps at most 64 known endpoints and shares at most
+32 per response.
 
 ### 4. Start the solo miner
 
@@ -475,7 +557,8 @@ the address and mempool queries below.
 | Request | What it does | Response/notes |
 | --- | --- | --- |
 | `GetTip` | Gets the node's selected tip, height, network ID, and cumulative work. | Empty nodes have no height or block ID. Cumulative work is hexadecimal text. |
-| `GetPeers` | Requests peer candidates. | At most 32 public addresses. |
+| `GetPeers` | Requests peer candidates. | At most 32 public IP and onion endpoints combined. |
+| `AnnounceOnionPeer { network_id, peer }` | Offers this node's Tor v3 endpoint for peer exchange. | Accepted endpoints are cached and returned by later `GetPeers` requests. |
 | `GetAddressSummary { address }` | Gets confirmed/available balance and output/activity counts. | Canonical-chain scan; available balance excludes outputs reserved by mempool spends. |
 | `GetAddressUtxos { address, offset, limit }` | Gets a page of current address UTXOs. | Page limit is 1–100; includes a mempool-reserved flag. |
 | `GetAddressHistory { address, offset, limit }` | Gets newest-first canonical address activity. | Page limit is 1–100. |
@@ -486,6 +569,10 @@ the address and mempool queries below.
 | `GetTemplate { known_template_id }` | Gets the current mining template. | May omit the template payload if the supplied template ID is unchanged. |
 | `SubmitTransaction { transaction }` | Validates and offers a transaction to the mempool. | Returns `Accepted` or `Rejected`; accepted transactions are relayed best-effort. |
 | `SubmitBlock { block }` | Fully validates and stores a block. | A valid side-branch block can be accepted without becoming the selected tip. |
+
+Onion announcements require peer support for the newer protocol message; older
+peers may reject or close the connection. Announcement failures are reported
+without aborting node startup.
 
 For example, a small Rust client can query the tip and request the first
 canonical block:
@@ -674,7 +761,8 @@ configuration; neither establishes a trusted genesis block.
 - Transaction and coinbase data from validated blocks can be looked up by ID.
   A block can be fetched by ID even if it is on a side branch; height-based
   block ranges refer to the current best-work chain.
-- The mempool and peer configuration are runtime state, not durable data.
+- The mempool is runtime-only; discovered and configured peer endpoints are
+  cached in `DATA_DIR/peers.json`.
 - Address UTXO, balance, and activity queries are rebuilt by scanning the
   selected chain; there is no separate persistent address index.
 
@@ -686,7 +774,8 @@ generic peer may also respond with `Rejected { reason }` to an invalid request.
 | Request | Normal response |
 | --- | --- |
 | `GetTip` | `Tip { network_id, height, block_id, cumulative_work }` |
-| `GetPeers` | `Peers { network_id, peers }` |
+| `GetPeers` | `Peers { network_id, peers, onion_peers }` |
+| `AnnounceOnionPeer { network_id, peer }` | `OnionPeerAnnouncement { network_id, accepted }` |
 | `GetAddressSummary { address }` | `AddressSummaryData { summary }` |
 | `GetAddressUtxos { address, offset, limit }` | `AddressUtxosData { address, offset, total, utxos }` |
 | `GetAddressHistory { address, offset, limit }` | `AddressHistoryData { address, offset, total, entries }` |

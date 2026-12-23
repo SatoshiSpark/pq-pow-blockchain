@@ -9,6 +9,7 @@
 pub mod block;
 pub mod chain;
 pub mod crypto;
+pub mod discovery;
 pub mod miner;
 pub mod node;
 pub mod p2p;
@@ -30,7 +31,8 @@ pub use miner::{
 pub use node::{MempoolSelection, Node, NodeError};
 pub use p2p::{
     AddressActivity, AddressSummary, AddressUtxo, BlockTemplate, MAX_ADDRESS_PAGE_SIZE,
-    MempoolTransaction, Message as P2pMessage, P2pClient, P2pError, TemplateTransaction,
+    MempoolTransaction, Message as P2pMessage, OnionPeerAddress, P2pClient, P2pError,
+    TemplateTransaction,
 };
 pub use storage::{BlockStore, StoreError};
 pub use transaction::{
