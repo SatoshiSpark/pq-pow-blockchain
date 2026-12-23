@@ -60,11 +60,11 @@ cargo run [--release] --bin pq-pow-blockchain -- --node [DATA_DIR] [BIND_ADDR] [
 ```
 
 The default mode uses a running Tor SOCKS proxy at `127.0.0.1:9050` for
-outbound peer and Nostr relay connections. For local testing without Tor, opt
-into direct networking explicitly:
+outbound peer connections. For local testing without Tor, opt into direct
+networking explicitly:
 
 ```sh
-cargo run --release --bin pq-pow-blockchain -- --node ./pq-pow-data 127.0.0.1:18444 --clearnet-only --no-nostr
+cargo run --release --bin pq-pow-blockchain -- --node ./pq-pow-data 127.0.0.1:18444 --clearnet-only
 ```
 
 The process stays in the foreground and listens until stopped. At startup it
@@ -77,14 +77,10 @@ console or a live status dashboard.
 | `DATA_DIR` | Directory for the node's block archive. | `pq-pow-data` |
 | `BIND_ADDR` | Numeric IP-and-port address to listen on. | `127.0.0.1:18444` |
 | `PEER_IP:PORT` or `HOST.onion:PORT` | Optional peer seed; repeat for more peers. Hostnames are accepted only in clearnet mode to avoid local DNS lookups. | None |
-| `--socks5 PROXY_ADDR` | Tor SOCKS5 proxy for all outbound peer and Nostr relay connections. No clearnet fallback is attempted if the proxy fails. | `127.0.0.1:9050` |
-| `--allow-clearnet` | Connect to IP peers directly; onion peers and Nostr relays still use Tor. This exposes your IP to direct peers. | Off |
-| `--clearnet-only` | Bypass Tor for IP peers and Nostr relays. Onion peers cannot be dialed. | Off |
-| `--no-nostr` | Disable Nostr relay discovery and announcements. | Nostr enabled |
-| `--nostr-relay URL` | Add a Nostr relay; repeat to add several. Combine with `--nostr-no-default-relays` to replace the built-in list. | Built-in list |
-| `--nostr-no-default-relays` | Disable the built-in Nostr relay list; add at least one relay with `--nostr-relay`. | Defaults on |
-| `--nostr-remove-relay URL` | Remove a URL from the built-in or explicitly added relay list; repeat as needed. | None |
-| `--onion-address HOST.onion:PORT` | Publish this node's externally configured Tor v3 hidden service. Configure its `HiddenServicePort` mapping separately. | None |
+| `--socks5 PROXY_ADDR` | Tor SOCKS5 proxy for outbound peer connections. No clearnet fallback is attempted if the proxy fails. | `127.0.0.1:9050` |
+| `--allow-clearnet` | Connect to IP peers directly; onion peers still use Tor. This exposes your IP to direct peers. | Off |
+| `--clearnet-only` | Bypass Tor for IP peers. Onion peers cannot be dialed. | Off |
+| `--onion-address HOST.onion:PORT` | Share this node's externally configured Tor v3 hidden service with connected peers. Configure its `HiddenServicePort` mapping separately. | None |
 
 The node's block archive is written under `DATA_DIR/blocks`. It contains one
 JSON file per accepted block, including valid side branches, plus an
@@ -110,7 +106,7 @@ Use a different data directory and bind port for each node. Start the first
 node as above, then start a second one in another terminal:
 
 ```sh
-cargo run --release --bin pq-pow-blockchain -- --node ./pq-pow-data-b 127.0.0.1:18445 127.0.0.1:18444 --clearnet-only --no-nostr
+cargo run --release --bin pq-pow-blockchain -- --node ./pq-pow-data-b 127.0.0.1:18445 127.0.0.1:18444 --clearnet-only
 ```
 
 The second node connects to the first, asks it for peer candidates, and tries to
@@ -127,17 +123,17 @@ protocol does not authenticate peers.
 
 #### Tor-only networking and onion services
 
-By default, all outbound peer TCP connections and Nostr relay WebSockets use
-the local SOCKS5 proxy at `127.0.0.1:9050`. Run Tor separately; the node does
-not start it or silently fall back to clearnet if the proxy is unavailable.
+By default, all outbound peer TCP connections use the local SOCKS5 proxy at
+`127.0.0.1:9050`. Run Tor separately; the node does not start it or silently
+fall back to clearnet if the proxy is unavailable.
 `--socks5 PROXY_ADDR` changes the proxy address. Numeric IP peer seeds are
 passed through SOCKS. In Tor-only mode, hostname seeds are rejected rather
 than resolved locally; use an IP address or `.onion` hostname. This avoids
 local DNS lookups. `--allow-clearnet` sends IP peer connections directly while
-retaining Tor for onion peers and Nostr relays. This reveals the node's egress
-IP to directly connected peers and resolves hostname seeds locally.
-`--clearnet-only` sends IP peer and Nostr relay connections directly, also
-resolving hostnames locally; onion peers cannot be dialed in this mode.
+retaining Tor for onion peers. This reveals the node's egress IP to directly
+connected peers and resolves hostname seeds locally. `--clearnet-only` sends
+IP peer connections directly, also resolving hostnames locally; onion peers
+cannot be dialed in this mode.
 
 To publish this node as an onion peer, configure a hidden service in the
 separately running Tor daemon and map it to the local P2P listener:
@@ -160,81 +156,60 @@ onion-side connection and forwards it to the local listener. Keep the hidden
 service key/directory private; Tor, not this node, creates and stores it.
 Configure `HiddenServicePort` to match the port in `--onion-address`.
 
-#### Nostr onion discovery
+#### Peer discovery and bootstrap
 
-Nostr discovery is enabled by default. At startup, the node queries the built-in
-relay list for signed events tagged with this chain's network ID, then attempts
-to connect to the returned onion endpoints through Tor. When
-`--onion-address` is set, the node signs and publishes its own address to the
-relays and refreshes that announcement daily. The signing key is generated
-once and stored with owner-only permissions in
-`DATA_DIR/nostr-signing-key`; keep it to preserve the node's Nostr identity.
-No initial blockchain peer address or inbound public P2P port is needed; new
-nodes can find one another through relays and connect over Tor. Nodes can also
-learn addresses from manually supplied peers or ordinary peer exchange.
+The node loads cached peers from `DATA_DIR/peers.json`, adds any seed addresses
+supplied on the command line, and asks reachable peers for their known public
+IP and onion addresses. It caches the returned addresses and tries them through
+Tor by default. When `--onion-address` is set, the node shares that address
+with connected peers. There are no external discovery relays, DNS seeds, or
+DHT lookups.
 
-Relay URLs are configurable. Add a relay, replace the defaults, or remove a
-default relay with:
-
-```sh
-# Add a relay alongside the built-in list.
-cargo run --release --bin pq-pow-blockchain -- --node ./pq-pow-data \
-  --nostr-relay wss://relay.example
-
-# Use only explicitly listed relays.
-cargo run --release --bin pq-pow-blockchain -- --node ./pq-pow-data \
-  --nostr-no-default-relays --nostr-relay wss://relay.example
-```
-
-Nostr relays store signed discovery events, not blockchain traffic. Events
-contain the public onion address and a network-specific tag; the relay can see
-that content. The node verifies event signatures, expiration, network tag, and
-onion address syntax, but a candidate is still untrusted until normal P2P
-network-ID validation succeeds. Relay URLs are external infrastructure
-dependencies; with the default SOCKS proxy, connections to them go through Tor.
-The node performs no UDP DHT lookups or announcements.
+A fresh node with no cached peers can be started with zero seeds, but it will
+not discover existing nodes by itself. Supply at least one reachable peer seed
+to join; after connecting, peer exchange supplies additional addresses. A node
+may also accept inbound connections and share its known peers with callers.
 
 #### Discovery routes and privacy
 
-Here, the exposed IP is the public address seen by a direct clearnet peer or
-relay. If a full-tunnel VPN carries that traffic, it is generally the VPN's
+Here, the exposed IP is the public address seen by a direct clearnet peer. If
+a full-tunnel VPN carries that traffic, it is generally the VPN's
 public exit address, not the user's home address.
 
 | Route | Manual peer needed? | How discovery works and what it exposes |
 | --- | --- | --- |
 | Direct inbound public TCP | No seed is needed to accept connections, but callers need the address. | A public listener behind NAT usually needs router port forwarding plus a firewall rule. Binding a public interface may expose it even if outbound traffic uses Tor. |
 | Configured peer seed | Yes. The operator supplies an IP or onion address. | Default connections go through Tor; the peer sees a Tor exit or an onion connection. `--allow-clearnet` sends IP peers directly, exposing the node's egress IP. |
-| Cached peers (`peers.json`) | Not on later starts, if peers were previously learned. | The cache is local. New peers come from manual seeds, peer exchange, or Nostr. Default outbound connections use Tor. |
+| Cached peers (`peers.json`) | Not on later starts, if peers were previously learned. | The cache is local. New peers come from manual seeds or peer exchange. Default outbound connections use Tor. |
 | Peer exchange | No additional manual address after connecting to one peer. | Connected blockchain peers exchange IP and onion candidates. IP peers use Tor by default; onion peers always require the SOCKS proxy. |
-| Nostr onion discovery | No manual blockchain peer or relay in default mode. | Queries configured Nostr relays for signed, network-tagged onion events. Relays store public discovery metadata but do not relay P2P traffic. Relay connections use Tor by default. No node needs a public P2P port when reachable through its onion service. |
-| Clearnet-only (`--clearnet-only`) | Same discovery sources as normal mode. | Peer and relay connections are direct; DNS and IP metadata are visible to network endpoints. Onion peers cannot be reached. |
+| Clearnet-only (`--clearnet-only`) | Same peer seeds and cache as normal mode. | Peer connections are direct; DNS and IP metadata are visible to network endpoints. Onion peers cannot be reached. |
 
-The default SOCKS5 proxy handles all outbound peer and Nostr relay TCP
-connections. If it is unavailable, connections fail rather than silently going
-direct. Onion service hosting is configured externally with Tor's
-`HiddenServicePort`; no public router forwarding is required.
+The default SOCKS5 proxy handles all outbound peer TCP connections. If it is
+unavailable, connections fail rather than silently going direct. Onion service
+hosting is configured externally with Tor's `HiddenServicePort`; no public
+router forwarding is required.
 
-To join without manually supplying a peer:
+To join using an initial onion peer seed:
 
 ```sh
 cargo run --release --bin pq-pow-blockchain -- \
-  --node ./pq-pow-data 127.0.0.1:18444 --onion-address HOST.onion:18444
+  --node ./pq-pow-data 127.0.0.1:18444 PEER.onion:18444 \
+  --onion-address OWN.onion:18444
 ```
 
-To opt in to direct IP peer connections while keeping Nostr relays and onion
-peers on Tor, add `--allow-clearnet`. To route IP peers and relays directly,
-add `--clearnet-only`; this cannot dial onion peers.
+To opt in to direct IP peer connections while keeping onion peers on Tor, add
+`--allow-clearnet`. To route IP peer connections directly, add
+`--clearnet-only`; this cannot dial onion peers.
 
 ### 3. What the node does at startup and while running
 
 On startup, a node:
 
 1. Opens its archive and revalidates saved blocks.
-2. Loads cached peers, processes configured IP/onion seeds, queries Nostr
-   relays, and asks reachable peers for IP and onion candidates. Outbound
-   connections use Tor by default. If `--onion-address` is set, the node
-   announces that endpoint to reachable peers and publishes a signed,
-   expiring Nostr event.
+2. Loads cached peers, processes configured IP/onion seeds, and asks reachable
+   peers for IP and onion candidates. Outbound connections use Tor by default.
+   If `--onion-address` is set, the node announces that endpoint to reachable
+   peers.
 3. Synchronizes from a peer only if that peer advertises more cumulative work.
    The current protocol requests one block per request, starting at height
    zero; this is simple but can be slow for a long history.
@@ -247,7 +222,7 @@ may need to be restarted with a reachable peer or synchronized through an
 embedded API. Failed peer relays are reported in the acceptance response and
 do not undo local acceptance.
 
-Addresses received through peer exchange or Nostr are treated as untrusted
+Addresses received through peer exchange are treated as untrusted
 candidates.
 Loopback, private, link-local, multicast, unspecified, and broadcast IP
 addresses are filtered from peer exchange; onion endpoints must be
@@ -838,9 +813,11 @@ wallet. The main operational and security work still required includes:
   bandwidth, or request-rate limits. Peer communication is plaintext and
   unauthenticated; public blockchain data needs no confidentiality, but
   operators may still need peer admission and abuse controls.
-- The node synchronizes during startup only. There is no background resync,
-  durable mempool, or pool-mining protocol. Address queries and explorer pages
-  scan the selected chain rather than using a persistent address index.
+- The node discovers peers and synchronizes during startup only; it does not
+  continuously resync existing peers or search for new peers while running.
+  There is no durable mempool or pool-mining protocol. Address queries and
+  explorer pages scan the selected chain rather than using a persistent
+  address index.
 - Branch UTXO snapshots structurally share unchanged map nodes, and canonical
   reorganizations update transaction indexes only across the changed suffix.
   The durable `utxo.redb` table is keyed by transaction ID and output index;

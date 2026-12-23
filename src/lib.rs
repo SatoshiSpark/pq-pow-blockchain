@@ -11,7 +11,6 @@ pub mod chain;
 pub mod crypto;
 pub mod miner;
 pub mod node;
-pub mod nostr_discovery;
 pub mod p2p;
 pub mod storage;
 pub mod transaction;

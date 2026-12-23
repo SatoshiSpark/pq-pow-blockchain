@@ -3,13 +3,9 @@ use std::{
     env,
     net::{SocketAddr, ToSocketAddrs},
     path::PathBuf,
-    thread,
 };
 
-use pq_pow_blockchain::{
-    ConsensusParams, Node, OnionPeerAddress,
-    nostr_discovery::{DEFAULT_RELAYS, NostrDiscovery},
-};
+use pq_pow_blockchain::{ConsensusParams, Node, OnionPeerAddress};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -17,10 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("pq-pow-blockchain protocol v3");
         println!("Run a node with:");
         println!(
-            "  cargo run -- --node [DATA_DIR] [BIND_ADDR] [PEER_IP:PORT|HOST.onion:PORT ...] [--socks5 PROXY_ADDR] [--allow-clearnet|--clearnet-only] [--no-nostr] [--nostr-relay URL] [--nostr-no-default-relays] [--nostr-remove-relay URL] [--onion-address HOST.onion:PORT]"
+            "  cargo run -- --node [DATA_DIR] [BIND_ADDR] [PEER_IP:PORT|HOST.onion:PORT ...] [--socks5 PROXY_ADDR] [--allow-clearnet|--clearnet-only] [--onion-address HOST.onion:PORT]"
         );
         println!(
-            "Defaults: data directory `pq-pow-data`, bind address `127.0.0.1:18444`, Tor SOCKS `127.0.0.1:9050`, Nostr discovery enabled."
+            "Defaults: data directory `pq-pow-data`, bind address `127.0.0.1:18444`, Tor SOCKS `127.0.0.1:9050`; no initial peer seed."
         );
         return Ok(());
     }
@@ -37,10 +33,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut allow_clearnet = false;
     let mut clearnet_only = false;
     let mut advertised_onion = None;
-    let mut nostr_enabled = true;
-    let mut nostr_defaults_enabled = true;
-    let mut nostr_relays = Vec::new();
-    let mut removed_nostr_relays = Vec::new();
     let mut seed_args = Vec::new();
     let mut index = 3;
     while index < args.len() {
@@ -62,24 +54,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--allow-clearnet" => allow_clearnet = true,
             "--clearnet-only" => clearnet_only = true,
-            "--no-nostr" => nostr_enabled = false,
-            "--nostr-relay" => {
-                index += 1;
-                nostr_relays.push(
-                    args.get(index)
-                        .ok_or("--nostr-relay requires a relay URL")?
-                        .clone(),
-                );
-            }
-            "--nostr-no-default-relays" => nostr_defaults_enabled = false,
-            "--nostr-remove-relay" => {
-                index += 1;
-                removed_nostr_relays.push(
-                    args.get(index)
-                        .ok_or("--nostr-remove-relay requires a relay URL")?
-                        .clone(),
-                );
-            }
             option if option.starts_with("--") => {
                 return Err(format!("unknown node option {option}").into());
             }
@@ -136,51 +110,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let nostr_discovery = if nostr_enabled {
-        let mut relays = if nostr_defaults_enabled {
-            DEFAULT_RELAYS
-                .iter()
-                .map(|relay| (*relay).to_owned())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        relays.extend(nostr_relays);
-        for removed in removed_nostr_relays {
-            let before = relays.len();
-            relays.retain(|relay| relay.trim_end_matches('/') != removed.trim_end_matches('/'));
-            if before == relays.len() {
-                eprintln!("Requested Nostr relay removal did not match a default relay: {removed}");
-            }
-        }
-        let discovery = NostrDiscovery::new(relays, socks5_proxy, &data_dir)?;
-        let report = discovery.discover_and_publish(node.advertised_onion_peer())?;
-        for failure in &report.relay_failures {
-            eprintln!("Nostr discovery failed: {failure}");
-        }
-        if report.published_relays == 0 && node.advertised_onion_peer().is_some() {
-            eprintln!("Nostr onion announcement was not acknowledged by any configured relay.");
-        }
-        if socks5_proxy.is_some() {
-            for peer in report.peers {
-                match node.add_onion_peer(peer.clone()) {
-                    Ok(()) => onion_peers.push(peer),
-                    Err(error) => eprintln!("Could not cache Nostr onion peer {peer}: {error}"),
-                }
-            }
-        } else if !report.peers.is_empty() {
-            eprintln!(
-                "Nostr found {} onion peer(s); use --socks5 PROXY_ADDR to connect to them.",
-                report.peers.len()
-            );
-        }
-        Some(discovery)
-    } else {
-        None
-    };
     if socks5_proxy.is_none() && !onion_peers.is_empty() {
         eprintln!("Saved onion peers skipped; use --socks5 PROXY_ADDR to contact them.");
         onion_peers.clear();
+    }
+    if let Some(own_peer) = node.advertised_onion_peer() {
+        onion_peers.retain(|peer| peer != own_peer);
     }
     let mut attempted = HashSet::new();
     let mut attempted_onion = HashSet::new();
@@ -240,11 +175,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     for failure in node.announce_onion_peer_to_known_peers() {
         eprintln!("Onion peer announcement failed: {failure}");
-    }
-    if let Some(discovery) = nostr_discovery
-        && let Some(peer) = node.advertised_onion_peer().cloned()
-    {
-        thread::spawn(move || discovery.announce_periodically(peer));
     }
     println!("Listening for peers on {bind_address}");
     println!(
