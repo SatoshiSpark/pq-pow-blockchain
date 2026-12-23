@@ -66,6 +66,7 @@ pub struct Node {
     onion_peers: Vec<OnionPeerAddress>,
     advertised_onion_peer: Option<OnionPeerAddress>,
     socks5_proxy: Option<SocketAddr>,
+    allow_clearnet_peer_connections: bool,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -148,6 +149,7 @@ impl Node {
             onion_peers: peer_cache.onion_peers,
             advertised_onion_peer: peer_cache.advertised_onion_peer,
             socks5_proxy: None,
+            allow_clearnet_peer_connections: false,
         })
     }
 
@@ -492,9 +494,17 @@ impl Node {
         Ok(())
     }
 
-    /// Sets the local SOCKS5 proxy used for onion peer connections.
+    /// Sets the local SOCKS5 proxy used for outbound peer connections.
     pub fn set_socks5_proxy(&mut self, proxy: SocketAddr) {
         self.socks5_proxy = Some(proxy);
+    }
+
+    /// Allows outbound IP peer connections to bypass SOCKS5.
+    ///
+    /// Onion peers continue to use SOCKS5. This is intended only for an
+    /// explicit clearnet opt-in.
+    pub fn set_allow_clearnet_peer_connections(&mut self, allow: bool) {
+        self.allow_clearnet_peer_connections = allow;
     }
 
     /// Publishes this node's Tor v3 address in peer-exchange responses.
@@ -516,7 +526,7 @@ impl Node {
 
     fn client_for_socket(&self, address: SocketAddr) -> P2pClient {
         match self.socks5_proxy {
-            Some(proxy) if is_public_peer(address) => {
+            Some(proxy) if !self.allow_clearnet_peer_connections => {
                 P2pClient::socket_through_socks5(proxy, address)
             }
             _ => P2pClient::new(address),
@@ -1374,10 +1384,45 @@ mod tests {
         transaction::{OutPoint, Transaction, TxOutput},
     };
     use std::{
+        io::{Read, Write},
         net::TcpListener,
         thread,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn socks_proxy_is_used_for_private_ip_peers_when_clearnet_is_not_allowed() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "pq-pow-blockchain-socks-peer-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut node = Node::open(&directory, ConsensusParams::default(), RANDOMX_KEY).unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_address = proxy.local_addr().unwrap();
+        node.set_socks5_proxy(proxy_address);
+
+        let proxy_task = thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 1]);
+            assert_eq!(&request[4..8], &[127, 0, 0, 1]);
+            stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+
+        assert!(node.discover_from(proxy_address).is_err());
+        proxy_task.join().unwrap();
+        drop(node);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn node_serves_peer_queries_and_reloads_persisted_history() {

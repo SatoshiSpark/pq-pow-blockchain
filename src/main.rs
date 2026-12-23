@@ -6,7 +6,10 @@ use std::{
     thread,
 };
 
-use pq_pow_blockchain::{ConsensusParams, Node, OnionPeerAddress, discovery::PublicDht};
+use pq_pow_blockchain::{
+    ConsensusParams, Node, OnionPeerAddress,
+    nostr_discovery::{DEFAULT_RELAYS, NostrDiscovery},
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -14,10 +17,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("pq-pow-blockchain protocol v3");
         println!("Run a node with:");
         println!(
-            "  cargo run -- --node [DATA_DIR] [BIND_ADDR] [PEER_HOST:PORT ...] [--public-dht] [--announce-public] [--socks5 PROXY_ADDR] [--onion-address HOST.onion:PORT]"
+            "  cargo run -- --node [DATA_DIR] [BIND_ADDR] [PEER_IP:PORT|HOST.onion:PORT ...] [--socks5 PROXY_ADDR] [--allow-clearnet|--clearnet-only] [--no-nostr] [--nostr-relay URL] [--nostr-no-default-relays] [--nostr-remove-relay URL] [--onion-address HOST.onion:PORT]"
         );
         println!(
-            "Defaults: data directory `pq-pow-data`, bind address `127.0.0.1:18444`; discovery options are opt-in."
+            "Defaults: data directory `pq-pow-data`, bind address `127.0.0.1:18444`, Tor SOCKS `127.0.0.1:9050`, Nostr discovery enabled."
         );
         return Ok(());
     }
@@ -29,25 +32,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get(2)
         .map_or("127.0.0.1:18444", String::as_str)
         .parse()?;
-    let mut public_dht_enabled = false;
-    let mut announce_public = false;
-    let mut socks5_proxy = None;
+    let mut socks5_proxy = Some("127.0.0.1:9050".parse::<SocketAddr>()?);
+    let mut socks5_explicit = false;
+    let mut allow_clearnet = false;
+    let mut clearnet_only = false;
     let mut advertised_onion = None;
+    let mut nostr_enabled = true;
+    let mut nostr_defaults_enabled = true;
+    let mut nostr_relays = Vec::new();
+    let mut removed_nostr_relays = Vec::new();
     let mut seed_args = Vec::new();
     let mut index = 3;
     while index < args.len() {
         match args[index].as_str() {
-            "--public-dht" => public_dht_enabled = true,
-            "--announce-public" => {
-                public_dht_enabled = true;
-                announce_public = true;
-            }
             "--socks5" => {
                 index += 1;
                 let proxy = args
                     .get(index)
                     .ok_or("--socks5 requires a proxy socket address")?;
                 socks5_proxy = Some(proxy.parse::<SocketAddr>()?);
+                socks5_explicit = true;
             }
             "--onion-address" => {
                 index += 1;
@@ -56,6 +60,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or("--onion-address requires HOST.onion:PORT")?;
                 advertised_onion = Some(OnionPeerAddress::parse_seed(address)?);
             }
+            "--allow-clearnet" => allow_clearnet = true,
+            "--clearnet-only" => clearnet_only = true,
+            "--no-nostr" => nostr_enabled = false,
+            "--nostr-relay" => {
+                index += 1;
+                nostr_relays.push(
+                    args.get(index)
+                        .ok_or("--nostr-relay requires a relay URL")?
+                        .clone(),
+                );
+            }
+            "--nostr-no-default-relays" => nostr_defaults_enabled = false,
+            "--nostr-remove-relay" => {
+                index += 1;
+                removed_nostr_relays.push(
+                    args.get(index)
+                        .ok_or("--nostr-remove-relay requires a relay URL")?
+                        .clone(),
+                );
+            }
             option if option.starts_with("--") => {
                 return Err(format!("unknown node option {option}").into());
             }
@@ -63,20 +87,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         index += 1;
     }
-    if announce_public
-        && (bind_address.port() == 0
-            || !bind_address.is_ipv4()
-            || (!bind_address.ip().is_unspecified() && !Node::is_public_peer_address(bind_address)))
-    {
-        return Err(
-            "--announce-public requires a nonzero port and a public or wildcard IPv4 bind address"
-                .into(),
-        );
+    if allow_clearnet && clearnet_only {
+        return Err("--allow-clearnet and --clearnet-only cannot be combined".into());
     }
-    let mut node = Node::open_default(data_dir, ConsensusParams::default())?;
+    if clearnet_only {
+        if socks5_explicit {
+            return Err("--socks5 cannot be combined with --clearnet-only".into());
+        }
+        socks5_proxy = None;
+    }
+    let mut node = Node::open_default(data_dir.clone(), ConsensusParams::default())?;
     if let Some(proxy) = socks5_proxy {
         node.set_socks5_proxy(proxy);
     }
+    node.set_allow_clearnet_peer_connections(allow_clearnet || clearnet_only);
     if let Some(address) = advertised_onion {
         node.set_advertised_onion_peer(address)?;
     }
@@ -87,13 +111,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             || seed.to_ascii_lowercase().contains(".onion:")
         {
             if socks5_proxy.is_none() {
-                return Err("onion peers require --socks5 PROXY_ADDR".into());
+                return Err("onion peers require Tor SOCKS; do not use --clearnet-only".into());
             }
             let peer = OnionPeerAddress::parse_seed(&seed)?;
             node.add_onion_peer(peer.clone())?;
             onion_peers.push(peer);
         } else {
-            let resolved: Vec<SocketAddr> = seed.to_socket_addrs()?.collect();
+            let resolved: Vec<SocketAddr> = match seed.parse::<SocketAddr>() {
+                Ok(address) => vec![address],
+                Err(_) if allow_clearnet || clearnet_only => seed.to_socket_addrs()?.collect(),
+                Err(_) => {
+                    return Err(format!(
+                        "hostname peer seeds are disabled in Tor-only mode to avoid local DNS resolution; --allow-clearnet or --clearnet-only permits local DNS resolution: {seed}"
+                    )
+                    .into());
+                }
+            };
             if resolved.is_empty() {
                 return Err(format!("peer seed {seed} resolved to no addresses").into());
             }
@@ -103,31 +136,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    let nostr_discovery = if nostr_enabled {
+        let mut relays = if nostr_defaults_enabled {
+            DEFAULT_RELAYS
+                .iter()
+                .map(|relay| (*relay).to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        relays.extend(nostr_relays);
+        for removed in removed_nostr_relays {
+            let before = relays.len();
+            relays.retain(|relay| relay.trim_end_matches('/') != removed.trim_end_matches('/'));
+            if before == relays.len() {
+                eprintln!("Requested Nostr relay removal did not match a default relay: {removed}");
+            }
+        }
+        let discovery = NostrDiscovery::new(relays, socks5_proxy, &data_dir)?;
+        let report = discovery.discover_and_publish(node.advertised_onion_peer())?;
+        for failure in &report.relay_failures {
+            eprintln!("Nostr discovery failed: {failure}");
+        }
+        if report.published_relays == 0 && node.advertised_onion_peer().is_some() {
+            eprintln!("Nostr onion announcement was not acknowledged by any configured relay.");
+        }
+        if socks5_proxy.is_some() {
+            for peer in report.peers {
+                match node.add_onion_peer(peer.clone()) {
+                    Ok(()) => onion_peers.push(peer),
+                    Err(error) => eprintln!("Could not cache Nostr onion peer {peer}: {error}"),
+                }
+            }
+        } else if !report.peers.is_empty() {
+            eprintln!(
+                "Nostr found {} onion peer(s); use --socks5 PROXY_ADDR to connect to them.",
+                report.peers.len()
+            );
+        }
+        Some(discovery)
+    } else {
+        None
+    };
     if socks5_proxy.is_none() && !onion_peers.is_empty() {
         eprintln!("Saved onion peers skipped; use --socks5 PROXY_ADDR to contact them.");
         onion_peers.clear();
     }
-    let public_dht = if public_dht_enabled {
-        match PublicDht::new() {
-            Ok(dht) => {
-                match dht.discover_peers() {
-                    Ok(discovered) => peers.extend(
-                        discovered
-                            .into_iter()
-                            .filter(|peer| Node::is_public_peer_address(*peer)),
-                    ),
-                    Err(error) => eprintln!("Public DHT lookup failed: {error}"),
-                }
-                Some(dht)
-            }
-            Err(error) => {
-                eprintln!("Public DHT unavailable: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     let mut attempted = HashSet::new();
     let mut attempted_onion = HashSet::new();
     loop {
@@ -187,16 +241,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for failure in node.announce_onion_peer_to_known_peers() {
         eprintln!("Onion peer announcement failed: {failure}");
     }
-    if announce_public {
-        if let Some(dht) = public_dht {
-            let port = bind_address.port();
-            thread::spawn(move || dht.announce_periodically(port));
-            println!(
-                "Announcing this node through the public Mainline DHT; its public IP will be visible."
-            );
-        } else {
-            eprintln!("Public announcement skipped because the DHT could not be started.");
-        }
+    if let Some(discovery) = nostr_discovery
+        && let Some(peer) = node.advertised_onion_peer().cloned()
+    {
+        thread::spawn(move || discovery.announce_periodically(peer));
     }
     println!("Listening for peers on {bind_address}");
     println!(
