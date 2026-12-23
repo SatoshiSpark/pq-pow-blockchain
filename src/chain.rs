@@ -20,10 +20,10 @@ use crate::{
     transaction::{MAX_TRANSACTION_SIZE, OutPoint, Transaction, TransactionError, TxOutput},
 };
 
-/// Number of blocks between difficulty adjustments.
-pub const DEFAULT_RETARGET_INTERVAL: u64 = 10;
+/// Number of preceding blocks considered for each difficulty adjustment.
+pub const DEFAULT_DIFFICULTY_WINDOW_BLOCKS: u64 = 1_000;
 /// Desired duration of each block, in seconds.
-pub const DEFAULT_BLOCK_TIME_SECS: u64 = 60;
+pub const DEFAULT_BLOCK_TIME_SECS: u64 = 20;
 const WORK_BITS: usize = 256;
 
 /// Consensus rules selected for this prototype network.
@@ -37,8 +37,8 @@ pub struct ConsensusParams {
     pub max_transaction_size: usize,
     /// Fixed coinbase subsidy in smallest currency units.
     pub subsidy: u128,
-    /// Blocks per difficulty-adjustment interval.
-    pub retarget_interval: u64,
+    /// Maximum number of preceding blocks used for difficulty adjustment.
+    pub difficulty_window_blocks: u64,
     /// Desired seconds per block.
     pub target_block_time_secs: u64,
 }
@@ -50,7 +50,7 @@ impl Default for ConsensusParams {
             max_block_size: MAX_BLOCK_SIZE,
             max_transaction_size: MAX_TRANSACTION_SIZE,
             subsidy: BLOCK_SUBSIDY,
-            retarget_interval: DEFAULT_RETARGET_INTERVAL,
+            difficulty_window_blocks: DEFAULT_DIFFICULTY_WINDOW_BLOCKS,
             target_block_time_secs: DEFAULT_BLOCK_TIME_SECS,
         }
     }
@@ -500,21 +500,20 @@ impl Blockchain {
         let Some(parent) = parent else {
             return Ok(self.params.target);
         };
-        if self.params.retarget_interval == 0 || self.params.target_block_time_secs == 0 {
+        if self.params.difficulty_window_blocks == 0 || self.params.target_block_time_secs == 0 {
             return Err(ChainError::InvalidConsensusParams);
         }
-        if !next_height.is_multiple_of(self.params.retarget_interval) {
+        let window_block_count = next_height.min(self.params.difficulty_window_blocks);
+        if window_block_count < 2 {
             return Ok(parent.block.header.target);
         }
-
         let first_height = next_height
-            .checked_sub(self.params.retarget_interval)
+            .checked_sub(window_block_count)
             .ok_or(ChainError::InvalidConsensusParams)?;
         let first = self.ancestor_at(parent, first_height)?;
-        let expected_span = self
-            .params
-            .retarget_interval
-            .checked_mul(self.params.target_block_time_secs)
+        let expected_span = window_block_count
+            .checked_sub(1)
+            .and_then(|intervals| intervals.checked_mul(self.params.target_block_time_secs))
             .ok_or(ChainError::InvalidConsensusParams)?;
         let actual_span = parent
             .block
@@ -953,6 +952,7 @@ mod tests {
 
         let mut chain = Blockchain::new(ConsensusParams {
             target: [0xff; 32],
+            difficulty_window_blocks: 1,
             ..ConsensusParams::default()
         });
         assert!(matches!(
@@ -1038,7 +1038,7 @@ mod tests {
             losing_parent,
             2,
             1,
-            [0xff; 32],
+            chain.expected_target_for_next().unwrap(),
             3,
             CoinbaseTransaction {
                 height: 2,
@@ -1261,7 +1261,7 @@ mod tests {
     #[test]
     fn retarget_clamps_to_a_quarter_or_four_times() {
         let initial = [0x40; 32];
-        let expected_span = 600;
+        let expected_span = 20;
         assert_eq!(
             retarget_target(initial, 0, expected_span).unwrap(),
             retarget_target(initial, expected_span / 4, expected_span).unwrap()
@@ -1277,15 +1277,20 @@ mod tests {
     }
 
     #[test]
-    fn retarget_uses_the_previous_adjustment_window() {
-        let target = [0xff; 32];
+    fn retargets_every_block_using_up_to_the_previous_window() {
+        let defaults = ConsensusParams::default();
+        assert_eq!(defaults.difficulty_window_blocks, 1_000);
+        assert_eq!(defaults.target_block_time_secs, 20);
+
+        let target = [0x40; 32];
         let mut chain = Blockchain::new(ConsensusParams {
             target,
-            retarget_interval: 2,
-            target_block_time_secs: 60,
+            difficulty_window_blocks: 3,
+            target_block_time_secs: 20,
             ..ConsensusParams::default()
         });
-        for height in 0..2u64 {
+        for (height, timestamp) in [100, 110, 130, 160, 200].into_iter().enumerate() {
+            let height = height as u64;
             let id = [(height + 1) as u8; 32];
             let parent = (height > 0).then_some([height as u8; 32]);
             chain.nodes.insert(
@@ -1296,7 +1301,7 @@ mod tests {
                             version: 1,
                             previous_block: parent.unwrap_or([0; 32]),
                             merkle_root: [0; 32],
-                            timestamp: 100 + height * 30,
+                            timestamp,
                             nonce: 0,
                             target,
                         },
@@ -1314,10 +1319,23 @@ mod tests {
                 },
             );
         }
+        let genesis = chain.nodes.get(&[1; 32]).unwrap();
+        assert_eq!(chain.expected_target(Some(genesis), 1).unwrap(), target);
+
         let parent = chain.nodes.get(&[2; 32]).unwrap();
         assert_eq!(
             chain.expected_target(Some(parent), 2).unwrap(),
-            retarget_target(target, 30, 120).unwrap()
+            retarget_target(target, 10, 20).unwrap()
+        );
+        let parent = chain.nodes.get(&[3; 32]).unwrap();
+        assert_eq!(
+            chain.expected_target(Some(parent), 3).unwrap(),
+            retarget_target(target, 30, 40).unwrap()
+        );
+        let parent = chain.nodes.get(&[4; 32]).unwrap();
+        assert_eq!(
+            chain.expected_target(Some(parent), 4).unwrap(),
+            retarget_target(target, 50, 40).unwrap()
         );
     }
 

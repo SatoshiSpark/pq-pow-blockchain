@@ -1064,6 +1064,7 @@ mod tests {
         ));
         let params = ConsensusParams {
             target: [0xff; 32],
+            difficulty_window_blocks: 1,
             ..ConsensusParams::default()
         };
         let mut node = Node::open(&directory, params, RANDOMX_KEY).unwrap();
@@ -1328,7 +1329,7 @@ mod tests {
         let mut genesis = Block::new(
             [0; 32],
             0,
-            timestamp,
+            timestamp.saturating_sub(20),
             params.target,
             0,
             CoinbaseTransaction {
@@ -1444,7 +1445,7 @@ mod tests {
             side_id,
             2,
             timestamp,
-            params.target,
+            node.chain().expected_target_for_next().unwrap(),
             2,
             CoinbaseTransaction {
                 height: 2,

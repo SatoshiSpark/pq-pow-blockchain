@@ -17,7 +17,7 @@ protocol.
 | Currency | 18 decimal places; amounts are integer `u128` atomic units. One coin is `10^18` units. |
 | Block reward | Fixed subsidy of 1 coin plus all fees in the block. The coinbase must claim exactly that sum. |
 | Proof of work | RandomX; the prototype uses a fixed seed key and an intentionally easy initial target. |
-| Difficulty | Retarget every 10 blocks toward 60 seconds per block; measured time is clamped to ¼×–4× the expected span. |
+| Difficulty | Retarget every block toward 20 seconds per block using up to the previous 1,000 blocks; measured time is clamped to ¼×–4× the expected span. |
 | Block size | 4 MiB maximum encoded block; 1 MiB maximum encoded ordinary transaction. Oversize blocks are rejected, not reward-penalized. |
 | Payments | Scriptless outputs to a suite-tagged, domain-separated BLAKE3 hash of a public key. Consensus accepts standardized ML-DSA and SLH-DSA suites only. |
 | Fork choice | A branch replaces the current choice only when it has strictly more cumulative work. Equal work preserves the branch the node selected first. |
@@ -26,8 +26,11 @@ protocol.
 These are the executable defaults, not a finished production-network
 specification. The node binary uses them directly; an embedded application can
 pass custom `ConsensusParams`, but its peers must use compatible rules. The
-sections below explain how to run the binaries, what their interfaces expose,
-and what they do not provide.
+difficulty and block-time defaults are consensus rules: nodes following the
+same chain must upgrade together. Archives created under the former schedule
+are revalidated on startup and may fail validation; use a new data directory
+when switching schedules. The sections below explain how to run the binaries,
+what their interfaces expose, and what they do not provide.
 
 ## Build and test
 
@@ -633,11 +636,13 @@ errors, and exact function signatures.
 - A timestamp may equal its parent's timestamp, but may not be earlier. A block
   later than the receiving node's current Unix time is rejected and not queued;
   a peer may resend it after that time.
-- Difficulty changes every 10 blocks by default. The implementation measures
-  the timestamp span from the block 10 heights earlier through the parent,
-  compares it with a 600-second expected span, and clamps the measured span to
-  one quarter through four times that expectation. The target comparison is
-  inclusive.
+- Difficulty is recalculated for every block by default, using up to the
+  previous 1,000 blocks on that block's branch. Before 1,000 blocks are
+  available, it uses all preceding blocks; with fewer than two preceding
+  blocks, the target remains unchanged. It measures the timestamp span from the
+  oldest block in the window through the parent and compares it with
+  `(block_count - 1) × 20 seconds`. The measured span is clamped to one quarter
+  through four times that expectation. The target comparison is inclusive.
 - Each block contributes `floor(2^256 / (target + 1))` to cumulative work. A
   node changes its selected tip only when a validated branch has strictly more
   work. Equal-work branches do not replace the first-selected branch; valid
