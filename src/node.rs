@@ -33,6 +33,9 @@ use crate::{
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(30);
 const PEER_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+const PEER_SCAN_FEW_PEERS_INTERVAL: Duration = Duration::from_secs(15);
+const PEER_SCAN_NO_PEERS_INTERVAL: Duration = Duration::from_secs(5);
+const FEW_RESPONSIVE_PEERS: usize = 3;
 const MAX_KNOWN_PEERS: usize = 64;
 /// Maximum number of transactions retained in the in-memory mempool.
 pub const MAX_MEMPOOL_TRANSACTIONS: usize = 64;
@@ -108,7 +111,9 @@ enum PeerScanEvent {
         operation: &'static str,
         error: String,
     },
-    Finished,
+    Finished {
+        responsive_peers: usize,
+    },
 }
 
 #[derive(Default)]
@@ -960,9 +965,9 @@ impl Node {
                     operation,
                     error,
                 }) => eprintln!("{operation} failed for {peer}: {error}"),
-                Ok(PeerScanEvent::Finished) => {
+                Ok(PeerScanEvent::Finished { responsive_peers }) => {
                     scan_running = false;
-                    next_scan = Instant::now() + PEER_SCAN_INTERVAL;
+                    next_scan = Instant::now() + peer_scan_retry_interval(responsive_peers);
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) if scan_running => {
@@ -1020,13 +1025,17 @@ impl Node {
         advertised_onion_peer: Option<OnionPeerAddress>,
         events: SyncSender<PeerScanEvent>,
     ) {
+        let mut responsive_peers = 0;
         for target in targets {
             let peer = match &target.source {
                 PeerSource::Socket(address) => address.to_string(),
                 PeerSource::Onion(address) => address.to_string(),
             };
             let peer_list = match target.client.request(&Message::GetPeers) {
-                Ok(response) => response,
+                Ok(response) => {
+                    responsive_peers += 1;
+                    response
+                }
                 Err(error) => {
                     if events
                         .send(PeerScanEvent::Discovered {
@@ -1232,7 +1241,7 @@ impl Node {
                 }
             }
         }
-        let _ = events.send(PeerScanEvent::Finished);
+        let _ = events.send(PeerScanEvent::Finished { responsive_peers });
     }
 
     fn remember_peer(&mut self, source: PeerSource) -> Result<(), NodeError> {
@@ -1713,6 +1722,14 @@ fn invalid_address_page_response() -> Message {
     }
 }
 
+fn peer_scan_retry_interval(responsive_peers: usize) -> Duration {
+    match responsive_peers {
+        0 => PEER_SCAN_NO_PEERS_INTERVAL,
+        1..=FEW_RESPONSIVE_PEERS => PEER_SCAN_FEW_PEERS_INTERVAL,
+        _ => PEER_SCAN_INTERVAL,
+    }
+}
+
 fn is_public_peer(peer: SocketAddr) -> bool {
     match peer.ip() {
         IpAddr::V4(address) => {
@@ -1984,8 +2001,26 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(events_rx.recv().unwrap(), PeerScanEvent::Finished));
+        assert!(matches!(
+            events_rx.recv().unwrap(),
+            PeerScanEvent::Finished {
+                responsive_peers: 0
+            }
+        ));
         peer_thread.join().unwrap();
+    }
+
+    #[test]
+    fn peer_retry_interval_is_shorter_when_few_peers_respond() {
+        assert_eq!(peer_scan_retry_interval(0), PEER_SCAN_NO_PEERS_INTERVAL);
+        assert_eq!(
+            peer_scan_retry_interval(FEW_RESPONSIVE_PEERS),
+            PEER_SCAN_FEW_PEERS_INTERVAL
+        );
+        assert_eq!(
+            peer_scan_retry_interval(FEW_RESPONSIVE_PEERS + 1),
+            PEER_SCAN_INTERVAL
+        );
     }
 
     #[test]

@@ -217,10 +217,11 @@ On startup, a node:
 4. Listens for inbound peers while continuing peer discovery and synchronization.
 
 During operation, newly accepted blocks and transactions are relayed to the
-node's configured and discovered peers on a best-effort basis. Every 60
-seconds, the node retries discovery and synchronization with its known peers;
-newly discovered peers are tried in the same scan. Failed peer relays are
-logged locally and do not delay or undo local acceptance.
+node's configured and discovered peers on a best-effort basis. The node
+retries discovery and synchronization with known peers after each scan: in 5
+seconds if none responded, 15 seconds if 1-3 responded, or 60 seconds if more
+than 3 responded. Failed peer relays are logged locally and do not delay or
+undo local acceptance.
 
 Addresses received through peer exchange are treated as untrusted
 candidates.
