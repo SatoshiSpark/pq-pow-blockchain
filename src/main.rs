@@ -109,11 +109,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Saved onion peers skipped; use --socks5 PROXY_ADDR to contact them.");
     }
     println!("Listening for peers on {bind_address}");
-    println!(
-        "Tip: {:?}; mempool transactions: {}",
-        node.chain().tip(),
-        node.mempool_len()
+    let tip = node.chain().tip().map_or_else(
+        || "no blocks".to_owned(),
+        |hash| {
+            format!(
+                "height {}, hash {}",
+                node.chain().next_height() - 1,
+                encode_hex(&hash)
+            )
+        },
     );
+    println!("Tip: {tip}; mempool transactions: {}", node.mempool_len());
     node.serve(bind_address)?;
     Ok(())
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
