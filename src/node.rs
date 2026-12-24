@@ -2,11 +2,11 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::mpsc::{TryRecvError, sync_channel},
+    sync::mpsc::{SyncSender, TryRecvError, sync_channel},
     thread,
     time::{Duration, Instant},
 };
@@ -86,6 +86,29 @@ struct PeerCache {
 enum PeerSource {
     Socket(SocketAddr),
     Onion(OnionPeerAddress),
+}
+
+struct PeerScanTarget {
+    source: PeerSource,
+    client: P2pClient,
+}
+
+enum PeerScanEvent {
+    Discovered {
+        peer: String,
+        response: Result<Message, String>,
+    },
+    SyncBlock {
+        peer: String,
+        block: Block,
+        acknowledgement: SyncSender<Result<(), String>>,
+    },
+    Failed {
+        peer: String,
+        operation: &'static str,
+        error: String,
+    },
+    Finished,
 }
 
 #[derive(Default)]
@@ -599,6 +622,15 @@ impl Node {
                 "peer returned a non-peer-list response".into(),
             ));
         };
+        self.add_peer_candidates(network_id, peers, onion_peers)
+    }
+
+    fn add_peer_candidates(
+        &mut self,
+        network_id: Hash,
+        peers: Vec<SocketAddr>,
+        onion_peers: Vec<OnionPeerAddress>,
+    ) -> Result<usize, NodeError> {
         if network_id != *NETWORK_ID {
             return Err(NodeError::NetworkMismatch {
                 expected: *NETWORK_ID,
@@ -863,9 +895,8 @@ impl Node {
                 }
             }
         });
-        let mut pending = VecDeque::new();
-        let mut scanned = HashSet::new();
-        let mut scanning = false;
+        let (peer_event_tx, peer_event_rx) = sync_channel(64);
+        let mut scan_running = false;
         let mut next_scan = Instant::now();
 
         loop {
@@ -885,68 +916,308 @@ impl Node {
                 }
             }
 
-            if !scanning && Instant::now() >= next_scan {
-                scanning = true;
-                scanned.clear();
+            match peer_event_rx.try_recv() {
+                Ok(PeerScanEvent::Discovered { peer, response }) => match response {
+                    Ok(Message::Peers {
+                        network_id,
+                        peers,
+                        onion_peers,
+                    }) => {
+                        if let Err(error) = self.add_peer_candidates(network_id, peers, onion_peers)
+                        {
+                            eprintln!("Peer discovery failed via {peer}: {error}");
+                        }
+                    }
+                    Ok(response) => {
+                        eprintln!(
+                            "Peer discovery failed via {peer}: unexpected response {response:?}"
+                        );
+                    }
+                    Err(error) => eprintln!("Peer discovery failed via {peer}: {error}"),
+                },
+                Ok(PeerScanEvent::SyncBlock {
+                    peer,
+                    block,
+                    acknowledgement,
+                }) => {
+                    let result = self
+                        .submit_block(block)
+                        .map(|acceptance| {
+                            println!("Accepted block {:02x?} from {peer}", acceptance.block_id);
+                        })
+                        .map_err(|error| error.to_string());
+                    if let Err(error) = &result {
+                        eprintln!("Synchronization failed from {peer}: {error}");
+                    }
+                    let _ = acknowledgement.send(result);
+                }
+                Ok(PeerScanEvent::Failed {
+                    peer,
+                    operation,
+                    error,
+                }) => eprintln!("{operation} failed for {peer}: {error}"),
+                Ok(PeerScanEvent::Finished) => {
+                    scan_running = false;
+                    next_scan = Instant::now() + PEER_SCAN_INTERVAL;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) if scan_running => {
+                    return Err(NodeError::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "peer scanner stopped",
+                    )));
+                }
+                Err(TryRecvError::Disconnected) => {}
             }
-            if scanning {
-                for peer in self.peers.iter().copied().map(PeerSource::Socket) {
-                    if !scanned.contains(&peer) && !pending.contains(&peer) {
-                        pending.push_back(peer);
-                    }
+
+            if !scan_running && Instant::now() >= next_scan {
+                scan_running = true;
+                let targets = self.peer_scan_targets();
+                let local_work = self.chain.cumulative_work().clone();
+                let advertised_onion_peer = self.advertised_onion_peer.clone();
+                let events = peer_event_tx.clone();
+                thread::spawn(move || {
+                    Self::run_peer_scan(targets, local_work, advertised_onion_peer, events);
+                });
+            }
+
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn peer_scan_targets(&self) -> Vec<PeerScanTarget> {
+        let mut targets: Vec<_> = self
+            .peers
+            .iter()
+            .copied()
+            .map(|address| PeerScanTarget {
+                source: PeerSource::Socket(address),
+                client: self.client_for_socket(address),
+            })
+            .collect();
+        if let Some(proxy) = self.socks5_proxy {
+            targets.extend(
+                self.onion_peers
+                    .iter()
+                    .filter(|peer| self.advertised_onion_peer.as_ref() != Some(*peer))
+                    .cloned()
+                    .map(|peer| PeerScanTarget {
+                        source: PeerSource::Onion(peer.clone()),
+                        client: P2pClient::through_socks5(proxy, peer),
+                    }),
+            );
+        }
+        targets
+    }
+
+    fn run_peer_scan(
+        targets: Vec<PeerScanTarget>,
+        local_work: BigUint,
+        advertised_onion_peer: Option<OnionPeerAddress>,
+        events: SyncSender<PeerScanEvent>,
+    ) {
+        for target in targets {
+            let peer = match &target.source {
+                PeerSource::Socket(address) => address.to_string(),
+                PeerSource::Onion(address) => address.to_string(),
+            };
+            let peer_list = target
+                .client
+                .request(&Message::GetPeers)
+                .map_err(|error| error.to_string());
+            if events
+                .send(PeerScanEvent::Discovered {
+                    peer: peer.clone(),
+                    response: peer_list,
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            if let Some(advertised_onion_peer) = &advertised_onion_peer {
+                let announcement = target.client.request(&Message::AnnounceOnionPeer {
+                    network_id: *NETWORK_ID,
+                    peer: advertised_onion_peer.clone(),
+                });
+                let failure = match announcement {
+                    Ok(Message::OnionPeerAnnouncement {
+                        network_id,
+                        accepted: true,
+                    }) if network_id == *NETWORK_ID => None,
+                    Ok(Message::OnionPeerAnnouncement {
+                        network_id,
+                        accepted: false,
+                    }) if network_id == *NETWORK_ID => Some("peer cache is full".to_owned()),
+                    Ok(Message::Rejected { reason }) => Some(reason),
+                    Ok(response) => Some(format!("unexpected response {response:?}")),
+                    Err(error) => Some(error.to_string()),
+                };
+                if let Some(error) = failure
+                    && events
+                        .send(PeerScanEvent::Failed {
+                            peer: peer.clone(),
+                            operation: "Onion peer announcement",
+                            error,
+                        })
+                        .is_err()
+                {
+                    return;
                 }
-                if self.socks5_proxy.is_some() {
-                    for peer in self
-                        .onion_peers
-                        .iter()
-                        .filter(|peer| self.advertised_onion_peer.as_ref() != Some(*peer))
-                        .cloned()
-                        .map(PeerSource::Onion)
+            }
+
+            let response = match target.client.get_tip() {
+                Ok(response) => response,
+                Err(error) => {
+                    if events
+                        .send(PeerScanEvent::Failed {
+                            peer,
+                            operation: "Synchronization",
+                            error: error.to_string(),
+                        })
+                        .is_err()
                     {
-                        if !scanned.contains(&peer) && !pending.contains(&peer) {
-                            pending.push_back(peer);
-                        }
-                    }
-                }
-                if let Some(peer) = pending.pop_front() {
-                    scanned.insert(peer.clone());
-                    match &peer {
-                        PeerSource::Socket(address) => {
-                            if let Err(error) = self.discover_from(*address) {
-                                eprintln!("Peer discovery failed via {address}: {error}");
-                            }
-                            match self.sync_from(*address) {
-                                Ok(count) => println!("Synchronized {count} blocks from {address}"),
-                                Err(error) => {
-                                    eprintln!("Synchronization failed from {address}: {error}");
-                                }
-                            }
-                        }
-                        PeerSource::Onion(address) => {
-                            if let Err(error) = self.discover_onion_from(address.clone()) {
-                                eprintln!("Peer discovery failed via {address}: {error}");
-                            }
-                            match self.sync_onion_from(address.clone()) {
-                                Ok(count) => println!("Synchronized {count} blocks from {address}"),
-                                Err(error) => {
-                                    eprintln!("Synchronization failed from {address}: {error}");
-                                }
-                            }
-                        }
+                        return;
                     }
                     continue;
                 }
-
-                scanning = false;
-                next_scan = Instant::now() + PEER_SCAN_INTERVAL;
-                for failure in self.announce_onion_peer_to_known_peers() {
-                    eprintln!("Onion peer announcement failed: {failure}");
+            };
+            let (remote_height, cumulative_work) = match response {
+                Message::Tip {
+                    network_id,
+                    height: Some(height),
+                    block_id: Some(_),
+                    cumulative_work,
+                } if network_id == *NETWORK_ID => (height, cumulative_work),
+                Message::Tip {
+                    network_id,
+                    height: None,
+                    block_id: None,
+                    ..
+                } if network_id == *NETWORK_ID => continue,
+                Message::Tip { network_id, .. } if network_id != *NETWORK_ID => {
+                    let _ = events.send(PeerScanEvent::Failed {
+                        peer,
+                        operation: "Synchronization",
+                        error: format!("peer has a different network ID {network_id:02x?}"),
+                    });
+                    continue;
                 }
+                _ => {
+                    let _ = events.send(PeerScanEvent::Failed {
+                        peer,
+                        operation: "Synchronization",
+                        error: "peer returned malformed chain-tip data".into(),
+                    });
+                    continue;
+                }
+            };
+            let Some(remote_work) = BigUint::parse_bytes(cumulative_work.as_bytes(), 16) else {
+                let _ = events.send(PeerScanEvent::Failed {
+                    peer,
+                    operation: "Synchronization",
+                    error: "peer returned invalid chainwork".into(),
+                });
+                continue;
+            };
+            if remote_work <= local_work {
                 continue;
             }
 
-            thread::sleep(Duration::from_millis(100));
+            let mut start_height = 0u64;
+            'sync: while start_height <= remote_height {
+                let response = match target.client.request(&Message::GetBlocks {
+                    start_height,
+                    count: MAX_BLOCKS_PER_RESPONSE as u8,
+                }) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let _ = events.send(PeerScanEvent::Failed {
+                            peer: peer.clone(),
+                            operation: "Synchronization",
+                            error: error.to_string(),
+                        });
+                        break;
+                    }
+                };
+                let Message::Blocks {
+                    start_height: response_height,
+                    blocks,
+                } = response
+                else {
+                    let _ = events.send(PeerScanEvent::Failed {
+                        peer: peer.clone(),
+                        operation: "Synchronization",
+                        error: "peer returned a non-blocks response".into(),
+                    });
+                    break;
+                };
+                if response_height != start_height
+                    || blocks.is_empty()
+                    || blocks.len() > MAX_BLOCKS_PER_RESPONSE
+                {
+                    let _ = events.send(PeerScanEvent::Failed {
+                        peer: peer.clone(),
+                        operation: "Synchronization",
+                        error: "peer returned an invalid block range".into(),
+                    });
+                    break;
+                }
+
+                let batch_len = blocks.len();
+                for block in blocks {
+                    let (ack_tx, ack_rx) = sync_channel(0);
+                    if events
+                        .send(PeerScanEvent::SyncBlock {
+                            peer: peer.clone(),
+                            block,
+                            acknowledgement: ack_tx,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    match ack_rx.recv() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => break 'sync,
+                    }
+                }
+                let Ok(advance) = u64::try_from(batch_len) else {
+                    let _ = events.send(PeerScanEvent::Failed {
+                        peer: peer.clone(),
+                        operation: "Synchronization",
+                        error: "block count overflow".into(),
+                    });
+                    break;
+                };
+                let Some(next_height) = start_height.checked_add(advance) else {
+                    let _ = events.send(PeerScanEvent::Failed {
+                        peer: peer.clone(),
+                        operation: "Synchronization",
+                        error: "block height overflow".into(),
+                    });
+                    break;
+                };
+                if next_height <= start_height {
+                    let _ = events.send(PeerScanEvent::Failed {
+                        peer: peer.clone(),
+                        operation: "Synchronization",
+                        error: "peer returned an empty block range".into(),
+                    });
+                    break;
+                }
+                start_height = next_height;
+                if start_height <= remote_height && batch_len < MAX_BLOCKS_PER_RESPONSE {
+                    let _ = events.send(PeerScanEvent::Failed {
+                        peer: peer.clone(),
+                        operation: "Synchronization",
+                        error: "peer returned an incomplete block range".into(),
+                    });
+                    break;
+                }
+            }
         }
+        let _ = events.send(PeerScanEvent::Finished);
     }
 
     fn remember_peer(&mut self, source: PeerSource) -> Result<(), NodeError> {
@@ -1148,8 +1419,49 @@ impl Node {
         stream.set_read_timeout(Some(PEER_TIMEOUT))?;
         stream.set_write_timeout(Some(PEER_TIMEOUT))?;
         let request = read_message(stream)?;
-        let response = self.handle_message(request)?;
-        write_message(stream, &response)?;
+        match request {
+            Message::SubmitBlock { block } => {
+                let (response, should_relay) = match self.accept_block(block.clone()) {
+                    Ok((acceptance, new_block)) => {
+                        (accepted_block_message(acceptance, Vec::new()), new_block)
+                    }
+                    Err(error) => (
+                        Message::Rejected {
+                            reason: error.to_string(),
+                        },
+                        false,
+                    ),
+                };
+                write_message(stream, &response)?;
+                if should_relay {
+                    self.relay_async(Message::SubmitBlock { block });
+                }
+            }
+            Message::SubmitTransaction { transaction } => {
+                let response = match self.submit_transaction(transaction.clone()) {
+                    Ok(txid) => Message::Accepted {
+                        object: "transaction".into(),
+                        id: txid,
+                        height: None,
+                        is_best_chain: None,
+                        cumulative_work: None,
+                        relay_failures: Vec::new(),
+                    },
+                    Err(error) => Message::Rejected {
+                        reason: error.to_string(),
+                    },
+                };
+                let should_relay = matches!(&response, Message::Accepted { .. });
+                write_message(stream, &response)?;
+                if should_relay {
+                    self.relay_async(Message::SubmitTransaction { transaction });
+                }
+            }
+            request => {
+                let response = self.handle_message(request)?;
+                write_message(stream, &response)?;
+            }
+        }
         Ok(())
     }
 
@@ -1286,27 +1598,46 @@ impl Node {
     }
 
     fn relay(&self, message: &Message) -> Vec<String> {
+        Self::relay_to_targets(self.relay_targets(), message)
+    }
+
+    fn relay_async(&self, message: Message) {
+        let targets = self.relay_targets();
+        thread::spawn(move || {
+            for failure in Self::relay_to_targets(targets, &message) {
+                eprintln!("Peer relay failed: {failure}");
+            }
+        });
+    }
+
+    fn relay_targets(&self) -> Vec<(String, P2pClient)> {
+        let mut targets: Vec<_> = self
+            .peers
+            .iter()
+            .copied()
+            .map(|peer| (peer.to_string(), self.client_for_socket(peer)))
+            .collect();
+        if let Some(proxy) = self.socks5_proxy {
+            targets.extend(
+                self.onion_peers
+                    .iter()
+                    .cloned()
+                    .map(|peer| (peer.to_string(), P2pClient::through_socks5(proxy, peer))),
+            );
+        }
+        targets
+    }
+
+    fn relay_to_targets(targets: Vec<(String, P2pClient)>, message: &Message) -> Vec<String> {
         let mut failures = Vec::new();
-        for peer in &self.peers {
-            match self.client_for_socket(*peer).request(message) {
+        for (peer, client) in targets {
+            match client.request(message) {
                 Ok(Message::Accepted { .. }) => {}
                 Ok(Message::Rejected { reason }) => {
                     failures.push(format!("{peer}: {reason}"));
                 }
                 Ok(other) => failures.push(format!("{peer}: unexpected response {other:?}")),
                 Err(error) => failures.push(format!("{peer}: {error}")),
-            }
-        }
-        if let Some(proxy) = self.socks5_proxy {
-            for peer in &self.onion_peers {
-                match P2pClient::through_socks5(proxy, peer.clone()).request(message) {
-                    Ok(Message::Accepted { .. }) => {}
-                    Ok(Message::Rejected { reason }) => {
-                        failures.push(format!("{peer}: {reason}"));
-                    }
-                    Ok(other) => failures.push(format!("{peer}: unexpected response {other:?}")),
-                    Err(error) => failures.push(format!("{peer}: {error}")),
-                }
             }
         }
         failures
@@ -1481,7 +1812,7 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
         thread,
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     #[test]
@@ -1519,6 +1850,90 @@ mod tests {
         let reloaded = Node::open(&directory, ConsensusParams::default(), RANDOMX_KEY).unwrap();
         assert_eq!(reloaded.peer_addresses(), &[proxy_address]);
         drop(reloaded);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mined_block_response_does_not_wait_for_peer_relay() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "pq-pow-blockchain-relay-timeout-{}-{nonce}",
+            std::process::id()
+        ));
+        let params = ConsensusParams {
+            target: [0xff; 32],
+            ..ConsensusParams::default()
+        };
+        let mut node = Node::open(&directory, params, RANDOMX_KEY).unwrap();
+        let miner = KeyPair::generate(SignatureSuite::MlDsa44).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut block = Block::new(
+            [0; 32],
+            0,
+            now,
+            [0xff; 32],
+            0,
+            CoinbaseTransaction {
+                height: 0,
+                outputs: vec![TxOutput {
+                    address: miner.address(),
+                    amount: BLOCK_SUBSIDY,
+                }],
+            },
+            vec![],
+        )
+        .unwrap();
+        block.mine(&node.randomx, 1).unwrap();
+        let block_id = block.block_id(&node.randomx).unwrap();
+
+        let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        node.add_peer(relay_listener.local_addr().unwrap()).unwrap();
+        let relay_thread = thread::spawn(move || {
+            let (mut stream, _) = relay_listener.accept().unwrap();
+            assert!(matches!(
+                read_message(&mut stream).unwrap(),
+                Message::SubmitBlock { .. }
+            ));
+            thread::sleep(Duration::from_millis(500));
+            write_message(
+                &mut stream,
+                &Message::Accepted {
+                    object: "block".into(),
+                    id: block_id,
+                    height: Some(0),
+                    is_best_chain: Some(true),
+                    cumulative_work: Some("1".into()),
+                    relay_failures: vec![],
+                },
+            )
+            .unwrap();
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client_thread = thread::spawn(move || P2pClient::new(address).send_block(block));
+        let (mut stream, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        node.handle_stream(&mut stream).unwrap();
+        let response_time = started.elapsed();
+        assert!(matches!(
+            client_thread.join().unwrap().unwrap(),
+            Message::Accepted {
+                object, id, ..
+            } if object == "block" && id == block_id
+        ));
+        assert!(
+            response_time < Duration::from_millis(400),
+            "block submission waited for the delayed peer relay: {response_time:?}"
+        );
+        relay_thread.join().unwrap();
+        drop(node);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1627,6 +2042,7 @@ mod tests {
                 panic!("expected zero-fee transaction relay");
             };
             assert_eq!(transaction.txid().unwrap(), txid);
+            thread::sleep(Duration::from_millis(500));
             write_message(
                 &mut stream,
                 &Message::Accepted {
@@ -1654,11 +2070,15 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let request_thread = thread::spawn(move || {
             let client = P2pClient::new(address);
+            let started = Instant::now();
+            let transaction_response = client.send_transaction(transaction).unwrap();
+            let relay_response_time = started.elapsed();
             (
                 client.get_tip().unwrap(),
                 client.request(&Message::GetPeers).unwrap(),
                 client.get_block(block_id).unwrap(),
-                client.send_transaction(transaction).unwrap(),
+                transaction_response,
+                relay_response_time,
                 client.get_transaction(txid).unwrap(),
                 client.get_template(None).unwrap(),
                 client.get_address_summary(miner_address).unwrap(),
@@ -1680,6 +2100,7 @@ mod tests {
             peers,
             block_response,
             accepted_transaction,
+            relay_response_time,
             transaction_response,
             template_response,
             address_summary,
@@ -1729,6 +2150,10 @@ mod tests {
                 fee: Some(0),
             }
         ));
+        assert!(
+            relay_response_time < Duration::from_millis(400),
+            "submission waited for the delayed peer relay: {relay_response_time:?}"
+        );
         assert!(matches!(
             node.handle_message(Message::GetTransaction { txid: coinbase_id })
                 .unwrap(),

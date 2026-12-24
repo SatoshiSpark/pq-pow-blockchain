@@ -220,7 +220,7 @@ During operation, newly accepted blocks and transactions are relayed to the
 node's configured and discovered peers on a best-effort basis. Every 60
 seconds, the node retries discovery and synchronization with its known peers;
 newly discovered peers are tried in the same scan. Failed peer relays are
-reported in the acceptance response and do not undo local acceptance.
+logged locally and do not delay or undo local acceptance.
 
 Addresses received through peer exchange are treated as untrusted
 candidates.
@@ -809,14 +809,14 @@ their counts and activity include only the selected canonical chain.
 The implementation is a prototype, not a production-ready public network or
 wallet. The main operational and security work still required includes:
 
-- Requests are handled sequentially from a bounded inbound queue, and outbound
-  peer scans are sequential; a slow peer can delay protocol work until its
-  connection timeout. There are no bandwidth or request-rate limits. Peer
-  communication is plaintext and unauthenticated; public blockchain data needs
-  no confidentiality, but operators may still need peer admission and abuse
-  controls. There is no durable mempool or pool-mining protocol. Address
-  queries and explorer pages scan the selected chain rather than using a
-  persistent address index.
+- Requests are handled sequentially from a bounded inbound queue; a slow
+  inbound caller can delay other requests until its connection timeout. Peer
+  scans and relays run separately from request handling. There are no bandwidth
+  or request-rate limits. Peer communication is plaintext and unauthenticated;
+  public blockchain data needs no confidentiality, but operators may still
+  need peer admission and abuse controls. There is no durable mempool or
+  pool-mining protocol. Address queries and explorer pages scan the selected
+  chain rather than using a persistent address index.
 - Branch UTXO snapshots structurally share unchanged map nodes, and canonical
   reorganizations update transaction indexes only across the changed suffix.
   The durable `utxo.redb` table is keyed by transaction ID and output index;
