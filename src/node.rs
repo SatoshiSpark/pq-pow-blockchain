@@ -2,11 +2,13 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::mpsc::{TryRecvError, sync_channel},
+    thread,
+    time::{Duration, Instant},
 };
 
 use num_bigint::BigUint;
@@ -30,6 +32,7 @@ use crate::{
 };
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(30);
+const PEER_SCAN_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_KNOWN_PEERS: usize = 64;
 /// Maximum number of transactions retained in the in-memory mempool.
 pub const MAX_MEMPOOL_TRANSACTIONS: usize = 64;
@@ -79,6 +82,7 @@ struct PeerCache {
     advertised_onion_peer: Option<OnionPeerAddress>,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum PeerSource {
     Socket(SocketAddr),
     Onion(OnionPeerAddress),
@@ -583,6 +587,7 @@ impl Node {
         client: P2pClient,
         source: PeerSource,
     ) -> Result<usize, NodeError> {
+        self.remember_peer(source)?;
         let response = client.request(&Message::GetPeers)?;
         let Message::Peers {
             network_id,
@@ -604,16 +609,6 @@ impl Node {
             return Err(NodeError::UnexpectedPeerResponse(
                 "peer exceeded the address-list limit".into(),
             ));
-        }
-        match source {
-            PeerSource::Socket(address) => match self.add_peer(address) {
-                Ok(()) | Err(NodeError::PeerLimitReached) => {}
-                Err(error) => return Err(error),
-            },
-            PeerSource::Onion(address) => match self.add_onion_peer(address) {
-                Ok(()) | Err(NodeError::PeerLimitReached) => {}
-                Err(error) => return Err(error),
-            },
         }
         let original_count = self.known_peer_count();
         let original_socket_count = self.peers.len();
@@ -746,12 +741,14 @@ impl Node {
     /// skipped, allowing the chain validator to accept divergent side branches
     /// and perform a reorganization when their cumulative work wins.
     pub fn sync_from(&mut self, address: SocketAddr) -> Result<usize, NodeError> {
+        self.add_peer(address)?;
         self.sync_with_client(self.client_for_socket(address))
     }
 
     /// Synchronizes from an onion peer through the configured SOCKS5 proxy.
     pub fn sync_onion_from(&mut self, address: OnionPeerAddress) -> Result<usize, NodeError> {
         let proxy = self.socks5_proxy.ok_or(NodeError::Socks5ProxyRequired)?;
+        self.add_onion_peer(address.clone())?;
         self.sync_with_client(P2pClient::through_socks5(proxy, address))
     }
 
@@ -844,22 +841,119 @@ impl Node {
         Ok(accepted_count)
     }
 
-    /// Runs a sequential TCP listener. Each connection carries one request and
-    /// one response; malformed/disconnected peers are logged and do not stop the
-    /// listener.
+    /// Accepts inbound TCP connections while periodically rediscovering and
+    /// syncing from every known peer. Requests are handled sequentially from a
+    /// bounded queue; malformed/disconnected peers do not stop the listener.
     pub fn serve(&mut self, address: SocketAddr) -> Result<(), NodeError> {
         let listener = TcpListener::bind(address)?;
-        for incoming in listener.incoming() {
-            match incoming {
-                Ok(mut stream) => {
+        let (incoming_tx, incoming_rx) = sync_channel(64);
+        thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if incoming_tx.send(Ok(stream)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        let _ = incoming_tx.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        });
+        let mut pending = VecDeque::new();
+        let mut scanned = HashSet::new();
+        let mut scanning = false;
+        let mut next_scan = Instant::now();
+
+        loop {
+            match incoming_rx.try_recv() {
+                Ok(Ok(mut stream)) => {
                     if let Err(error) = self.handle_stream(&mut stream) {
                         eprintln!("peer connection failed: {error}");
                     }
                 }
-                Err(error) => return Err(NodeError::Io(error)),
+                Ok(Err(error)) => return Err(NodeError::Io(error)),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    return Err(NodeError::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "peer listener stopped",
+                    )));
+                }
             }
+
+            if !scanning && Instant::now() >= next_scan {
+                scanning = true;
+                scanned.clear();
+            }
+            if scanning {
+                for peer in self.peers.iter().copied().map(PeerSource::Socket) {
+                    if !scanned.contains(&peer) && !pending.contains(&peer) {
+                        pending.push_back(peer);
+                    }
+                }
+                if self.socks5_proxy.is_some() {
+                    for peer in self
+                        .onion_peers
+                        .iter()
+                        .filter(|peer| self.advertised_onion_peer.as_ref() != Some(*peer))
+                        .cloned()
+                        .map(PeerSource::Onion)
+                    {
+                        if !scanned.contains(&peer) && !pending.contains(&peer) {
+                            pending.push_back(peer);
+                        }
+                    }
+                }
+                if let Some(peer) = pending.pop_front() {
+                    scanned.insert(peer.clone());
+                    match &peer {
+                        PeerSource::Socket(address) => {
+                            if let Err(error) = self.discover_from(*address) {
+                                eprintln!("Peer discovery failed via {address}: {error}");
+                            }
+                            match self.sync_from(*address) {
+                                Ok(count) => println!("Synchronized {count} blocks from {address}"),
+                                Err(error) => {
+                                    eprintln!("Synchronization failed from {address}: {error}");
+                                }
+                            }
+                        }
+                        PeerSource::Onion(address) => {
+                            if let Err(error) = self.discover_onion_from(address.clone()) {
+                                eprintln!("Peer discovery failed via {address}: {error}");
+                            }
+                            match self.sync_onion_from(address.clone()) {
+                                Ok(count) => println!("Synchronized {count} blocks from {address}"),
+                                Err(error) => {
+                                    eprintln!("Synchronization failed from {address}: {error}");
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                scanning = false;
+                next_scan = Instant::now() + PEER_SCAN_INTERVAL;
+                for failure in self.announce_onion_peer_to_known_peers() {
+                    eprintln!("Onion peer announcement failed: {failure}");
+                }
+                continue;
+            }
+
+            thread::sleep(Duration::from_millis(100));
         }
-        Ok(())
+    }
+
+    fn remember_peer(&mut self, source: PeerSource) -> Result<(), NodeError> {
+        match source {
+            PeerSource::Socket(address) => self.add_peer(address),
+            PeerSource::Onion(address) => self.add_onion_peer(address),
+        }
     }
 
     /// Handles one protocol message directly, useful for embedding a node.
@@ -1419,8 +1513,12 @@ mod tests {
         });
 
         assert!(node.discover_from(proxy_address).is_err());
+        assert_eq!(node.peer_addresses(), &[proxy_address]);
         proxy_task.join().unwrap();
         drop(node);
+        let reloaded = Node::open(&directory, ConsensusParams::default(), RANDOMX_KEY).unwrap();
+        assert_eq!(reloaded.peer_addresses(), &[proxy_address]);
+        drop(reloaded);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

@@ -160,10 +160,11 @@ Configure `HiddenServicePort` to match the port in `--onion-address`.
 
 The node loads cached peers from `DATA_DIR/peers.json`, adds any seed addresses
 supplied on the command line, and asks reachable peers for their known public
-IP and onion addresses. It caches the returned addresses and tries them through
-Tor by default. When `--onion-address` is set, the node shares that address
-with connected peers. There are no external discovery relays, DNS seeds, or
-DHT lookups.
+IP and onion addresses. Configured, discovered, and outbound-contacted
+addresses are persisted, including peers that fail to respond, and retried
+while the node runs. It tries them through Tor by default. When
+`--onion-address` is set, the node shares that address with known peers. There
+are no external discovery relays, DNS seeds, or DHT lookups.
 
 A fresh node with no cached peers can be started with zero seeds, but it will
 not discover existing nodes by itself. Supply at least one reachable peer seed
@@ -213,14 +214,13 @@ On startup, a node:
 3. Synchronizes from a peer only if that peer advertises more cumulative work.
    The current protocol requests one block per request, starting at height
    zero; this is simple but can be slow for a long history.
-4. Begins listening after startup discovery and synchronization attempts.
+4. Listens for inbound peers while continuing peer discovery and synchronization.
 
 During operation, newly accepted blocks and transactions are relayed to the
-node's configured and discovered peers on a best-effort basis. There is no
-background periodic chain-sync loop: if a node misses blocks after startup, it
-may need to be restarted with a reachable peer or synchronized through an
-embedded API. Failed peer relays are reported in the acceptance response and
-do not undo local acceptance.
+node's configured and discovered peers on a best-effort basis. Every 60
+seconds, the node retries discovery and synchronization with its known peers;
+newly discovered peers are tried in the same scan. Failed peer relays are
+reported in the acceptance response and do not undo local acceptance.
 
 Addresses received through peer exchange are treated as untrusted
 candidates.
@@ -809,15 +809,14 @@ their counts and activity include only the selected canonical chain.
 The implementation is a prototype, not a production-ready public network or
 wallet. The main operational and security work still required includes:
 
-- The TCP server handles requests sequentially, with no connection,
-  bandwidth, or request-rate limits. Peer communication is plaintext and
-  unauthenticated; public blockchain data needs no confidentiality, but
-  operators may still need peer admission and abuse controls.
-- The node discovers peers and synchronizes during startup only; it does not
-  continuously resync existing peers or search for new peers while running.
-  There is no durable mempool or pool-mining protocol. Address queries and
-  explorer pages scan the selected chain rather than using a persistent
-  address index.
+- Requests are handled sequentially from a bounded inbound queue, and outbound
+  peer scans are sequential; a slow peer can delay protocol work until its
+  connection timeout. There are no bandwidth or request-rate limits. Peer
+  communication is plaintext and unauthenticated; public blockchain data needs
+  no confidentiality, but operators may still need peer admission and abuse
+  controls. There is no durable mempool or pool-mining protocol. Address
+  queries and explorer pages scan the selected chain rather than using a
+  persistent address index.
 - Branch UTXO snapshots structurally share unchanged map nodes, and canonical
   reorganizations update transaction indexes only across the changed suffix.
   The durable `utxo.redb` table is keyed by transaction ID and output index;

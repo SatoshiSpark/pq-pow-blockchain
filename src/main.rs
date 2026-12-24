@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     env,
     net::{SocketAddr, ToSocketAddrs},
     path::PathBuf,
@@ -78,8 +77,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(address) = advertised_onion {
         node.set_advertised_onion_peer(address)?;
     }
-    let mut peers = node.peer_addresses().to_vec();
-    let mut onion_peers = node.onion_peer_addresses().to_vec();
     for seed in seed_args {
         if seed.to_ascii_lowercase().ends_with(".onion")
             || seed.to_ascii_lowercase().contains(".onion:")
@@ -89,7 +86,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let peer = OnionPeerAddress::parse_seed(&seed)?;
             node.add_onion_peer(peer.clone())?;
-            onion_peers.push(peer);
         } else {
             let resolved: Vec<SocketAddr> = match seed.parse::<SocketAddr>() {
                 Ok(address) => vec![address],
@@ -106,75 +102,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for peer in resolved {
                 node.add_peer(peer)?;
-                peers.push(peer);
             }
         }
     }
-    if socks5_proxy.is_none() && !onion_peers.is_empty() {
+    if socks5_proxy.is_none() && !node.onion_peer_addresses().is_empty() {
         eprintln!("Saved onion peers skipped; use --socks5 PROXY_ADDR to contact them.");
-        onion_peers.clear();
-    }
-    if let Some(own_peer) = node.advertised_onion_peer() {
-        onion_peers.retain(|peer| peer != own_peer);
-    }
-    let mut attempted = HashSet::new();
-    let mut attempted_onion = HashSet::new();
-    loop {
-        if let Some(peer) = peers.pop() {
-            if attempted.insert(peer) {
-                if let Err(error) = node.discover_from(peer) {
-                    eprintln!("Peer discovery failed via {peer}: {error}");
-                }
-                match node.sync_from(peer) {
-                    Ok(count) => println!("Synchronized {count} blocks from {peer}"),
-                    Err(error) => eprintln!("Synchronization failed from {peer}: {error}"),
-                }
-            }
-            peers.extend(
-                node.peer_addresses()
-                    .iter()
-                    .copied()
-                    .filter(|address| !attempted.contains(address)),
-            );
-            if socks5_proxy.is_some() {
-                onion_peers.extend(
-                    node.onion_peer_addresses()
-                        .iter()
-                        .filter(|address| !attempted_onion.contains(*address))
-                        .cloned(),
-                );
-            }
-            continue;
-        }
-        let Some(peer) = onion_peers.pop() else {
-            break;
-        };
-        if attempted_onion.insert(peer.clone()) {
-            if let Err(error) = node.discover_onion_from(peer.clone()) {
-                eprintln!("Peer discovery failed via {peer}: {error}");
-            }
-            match node.sync_onion_from(peer.clone()) {
-                Ok(count) => println!("Synchronized {count} blocks from {peer}"),
-                Err(error) => eprintln!("Synchronization failed from {peer}: {error}"),
-            }
-        }
-        peers.extend(
-            node.peer_addresses()
-                .iter()
-                .copied()
-                .filter(|address| !attempted.contains(address)),
-        );
-        if socks5_proxy.is_some() {
-            onion_peers.extend(
-                node.onion_peer_addresses()
-                    .iter()
-                    .filter(|address| !attempted_onion.contains(*address))
-                    .cloned(),
-            );
-        }
-    }
-    for failure in node.announce_onion_peer_to_known_peers() {
-        eprintln!("Onion peer announcement failed: {failure}");
     }
     println!("Listening for peers on {bind_address}");
     println!(
