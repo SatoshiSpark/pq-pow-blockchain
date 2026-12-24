@@ -320,6 +320,9 @@ pub enum P2pError {
     /// Frame length is zero, too large, or invalid.
     #[error("invalid P2P frame length {0}")]
     InvalidFrameLength(usize),
+    /// The peer closed the connection before sending a complete frame.
+    #[error("peer closed the connection before sending a complete P2P frame")]
+    TruncatedFrame,
     /// The peer sent a message type that does not answer the request.
     #[error("unexpected P2P response: {0}")]
     UnexpectedResponse(String),
@@ -569,8 +572,19 @@ fn connect_through_socks5(proxy: SocketAddr, request: &[u8]) -> Result<TcpStream
         ));
     }
     if response[1] != 0 {
+        let reason = match response[1] {
+            1 => "general failure",
+            2 => "connection not allowed by the proxy ruleset",
+            3 => "network unreachable",
+            4 => "host unreachable",
+            5 => "connection refused",
+            6 => "TTL expired",
+            7 => "command unsupported",
+            8 => "address type unsupported",
+            _ => "unknown SOCKS5 failure",
+        };
         return Err(P2pError::Socks5(format!(
-            "proxy rejected the connection with status {}",
+            "proxy rejected the connection: {reason} (status {})",
             response[1]
         )));
     }
@@ -615,14 +629,24 @@ pub fn write_message(stream: &mut impl Write, message: &Message) -> Result<(), P
 /// Reads one length-prefixed JSON message without allocating beyond the frame cap.
 pub fn read_message(stream: &mut impl Read) -> Result<Message, P2pError> {
     let mut length_bytes = [0u8; 4];
-    stream.read_exact(&mut length_bytes)?;
+    read_frame_bytes(stream, &mut length_bytes)?;
     let length = u32::from_le_bytes(length_bytes) as usize;
     if length == 0 || length > MAX_P2P_MESSAGE_SIZE {
         return Err(P2pError::InvalidFrameLength(length));
     }
     let mut payload = vec![0u8; length];
-    stream.read_exact(&mut payload)?;
+    read_frame_bytes(stream, &mut payload)?;
     Ok(serde_json::from_slice(&payload)?)
+}
+
+fn read_frame_bytes(stream: &mut impl Read, buffer: &mut [u8]) -> Result<(), P2pError> {
+    stream.read_exact(buffer).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            P2pError::TruncatedFrame
+        } else {
+            P2pError::Io(error)
+        }
+    })
 }
 
 impl From<BlockAcceptance> for Message {
@@ -773,6 +797,14 @@ mod tests {
         assert!(matches!(
             read_message(&mut &[0, 0, 0, 0][..]),
             Err(P2pError::InvalidFrameLength(0))
+        ));
+        assert!(matches!(
+            read_message(&mut &[1, 0][..]),
+            Err(P2pError::TruncatedFrame)
+        ));
+        assert!(matches!(
+            read_message(&mut &[5, 0, 0, 0, b'{'][..]),
+            Err(P2pError::TruncatedFrame)
         ));
         let oversized = (MAX_P2P_MESSAGE_SIZE as u32 + 1).to_le_bytes();
         assert!(matches!(

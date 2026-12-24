@@ -943,7 +943,11 @@ impl Node {
                     let result = self
                         .submit_block(block)
                         .map(|acceptance| {
-                            println!("Accepted block {:02x?} from {peer}", acceptance.block_id);
+                            println!(
+                                "Accepted block {} at height {} from {peer}",
+                                encode_hex(&acceptance.block_id),
+                                acceptance.height
+                            );
                         })
                         .map_err(|error| error.to_string());
                     if let Err(error) = &result {
@@ -1021,14 +1025,25 @@ impl Node {
                 PeerSource::Socket(address) => address.to_string(),
                 PeerSource::Onion(address) => address.to_string(),
             };
-            let peer_list = target
-                .client
-                .request(&Message::GetPeers)
-                .map_err(|error| error.to_string());
+            let peer_list = match target.client.request(&Message::GetPeers) {
+                Ok(response) => response,
+                Err(error) => {
+                    if events
+                        .send(PeerScanEvent::Discovered {
+                            peer,
+                            response: Err(error.to_string()),
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            };
             if events
                 .send(PeerScanEvent::Discovered {
                     peer: peer.clone(),
-                    response: peer_list,
+                    response: Ok(peer_list),
                 })
                 .is_err()
             {
@@ -1740,6 +1755,10 @@ fn accepted_block_message(accepted: BlockAcceptance, relay_failures: Vec<String>
     }
 }
 
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Persistent node and peer-operation errors.
 #[derive(Debug, Error)]
 pub enum NodeError {
@@ -1935,6 +1954,38 @@ mod tests {
         relay_thread.join().unwrap();
         drop(node);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn peer_scan_skips_other_requests_after_a_truncated_discovery_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(matches!(
+                read_message(&mut stream).unwrap(),
+                Message::GetPeers
+            ));
+        });
+        let (events_tx, events_rx) = sync_channel(4);
+        Node::run_peer_scan(
+            vec![PeerScanTarget {
+                source: PeerSource::Socket(address),
+                client: P2pClient::new(address),
+            }],
+            BigUint::default(),
+            None,
+            events_tx,
+        );
+        assert!(matches!(
+            events_rx.recv().unwrap(),
+            PeerScanEvent::Discovered {
+                response: Err(_),
+                ..
+            }
+        ));
+        assert!(matches!(events_rx.recv().unwrap(), PeerScanEvent::Finished));
+        peer_thread.join().unwrap();
     }
 
     #[test]
